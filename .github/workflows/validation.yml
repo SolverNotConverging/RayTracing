@@ -1,0 +1,126 @@
+name: Native and wheel validation
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CMAKE_BUILD_PARALLEL_LEVEL: "2"
+  CMAKE_BUILD_TYPE: Release
+  MPLBACKEND: Agg
+  PYVISTA_OFF_SCREEN: "true"
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: python -m pip install "cmake>=4.2"
+      - name: Install Eigen on Ubuntu
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libeigen3-dev
+      - name: Install Eigen on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          vcpkg install eigen3:x64-windows
+          "CMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" |
+            Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Configure and build native library
+        run: |
+          git rev-parse HEAD
+          cmake --version
+          cmake -S . -B build/native -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/native --config Release
+      - name: Run numerical tests
+        run: ctest --test-dir build/native -C Release --output-on-failure
+      - name: Install and consume the exported CMake package
+        run: |
+          cmake --install build/native --prefix "${{ github.workspace }}/build/sdk" --config Release
+          cmake -S examples/cpp -B build/consumer -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="${{ github.workspace }}/build/sdk"
+          cmake --build build/consumer --config Release
+      - name: Run external consumer binaries
+        shell: python
+        run: |
+          import hashlib, pathlib, platform, subprocess, sys
+          print(platform.platform())
+          root = pathlib.Path("build/consumer")
+          for name in ("multipath", "gaussian_beam", "wideband"):
+              binary = root / "Release" / (name + ".exe") if sys.platform == "win32" else root / name
+              print(binary.resolve(), hashlib.sha256(binary.read_bytes()).hexdigest())
+              subprocess.run([binary.resolve()], check=True)
+      - name: Check reference data stayed unchanged
+        run: git diff --exit-code
+
+  wheel:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [minimal, viz]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Install prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libeigen3-dev
+          python -m pip install "cmake>=4.2" ninja
+          cmake --version
+          c++ --version
+      - name: Install virtual display and Mesa
+        if: matrix.variant == 'viz'
+        run: sudo apt-get install -y xvfb xauth libgl1 libegl1 libgl1-mesa-dri libsm6 libxrender1 libxext6
+      - name: Build a fresh wheel and install into an empty environment
+        shell: bash
+        run: |
+          git rev-parse HEAD
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheels" .
+          wheel=( "$RUNNER_TEMP"/wheels/raytracing-*.whl )
+          test "${#wheel[@]}" -eq 1
+          sha256sum "${wheel[0]}"
+          python -m venv "$RUNNER_TEMP/validation"
+          source "$RUNNER_TEMP/validation/bin/activate"
+          extras=""
+          if [[ "${{ matrix.variant }}" == "viz" ]]; then extras="[viz]"; fi
+          python -m pip install pytest "${wheel[0]}$extras"
+          python -m pip freeze
+      - name: Test installed wheel from outside the source tree
+        shell: bash
+        run: |
+          source "$RUNNER_TEMP/validation/bin/activate"
+          cd "$RUNNER_TEMP"
+          python - <<'PY'
+          import hashlib, importlib.util, pathlib, platform, sys
+          import raytracing as rt
+          binary = pathlib.Path(rt._core.__file__).resolve()
+          assert binary.is_relative_to(pathlib.Path(sys.prefix).resolve())
+          print(platform.platform(), sys.version, rt.__version__, binary, hashlib.sha256(binary.read_bytes()).hexdigest())
+          for module in ("matplotlib", "pyvista"):
+              assert (importlib.util.find_spec(module) is not None) == ("${{ matrix.variant }}" == "viz")
+          PY
+          prefix=()
+          if [[ "${{ matrix.variant }}" == "viz" ]]; then
+            prefix=(xvfb-run -a)
+            python -c "import matplotlib, pyvista"
+          fi
+          "${prefix[@]}" python -m pytest "$GITHUB_WORKSPACE/tests/python" -q -ra -p no:cacheprovider
+          python "$GITHUB_WORKSPACE/benchmarks/channel_performance.py" --quick --backend cpu \
+            --cmake-cache "$GITHUB_WORKSPACE"/build/*/CMakeCache.txt --output "$RUNNER_TEMP/channels.json"
+      - name: Check reference data stayed unchanged
+        run: git diff --exit-code

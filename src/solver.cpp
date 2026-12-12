@@ -1,7 +1,8 @@
 #include <raytracing/solver.hpp>
+#include "images.hpp"
+#include "queries.hpp"
 #include <algorithm>
 #include <cmath>
-#include <set>
 #include <stdexcept>
 
 namespace rt {
@@ -13,6 +14,8 @@ namespace rt {
         bool positive(double x) { return std::isfinite(x) && x > 0; }
 
         void validate(const SolverConfig &c) {
+            require(c.maxImageOrder >= 1 && c.maxDiffractions >= 0 && c.maxDiffractions <= 1,
+                    "Image order must be positive and diffraction order must be 0 or 1");
             require(positive(c.frequencyHz) && c.rayCount > 0 && c.maxReflections >= 0 && positive(c.maxDistance) &&
                     positive(c.receptionRadius) && positive(c.sourceReference) &&
                     std::isfinite(c.delayTolerance) && c.delayTolerance >= 0,
@@ -37,29 +40,38 @@ namespace rt {
                     "Invalid path deduplication tolerances");
         }
 
-        bool curved(const Surface &surface) {
-            return std::holds_alternative<Sphere>(surface) || std::holds_alternative<Cylinder>(surface);
-        }
-
         std::vector<std::size_t> sequence_of(const SequenceEvaluation &geometry) {
             std::vector<std::size_t> sequence;
             for (const auto &hit: geometry.reflections) sequence.push_back(hit.surfaceIndex);
             return sequence;
         }
 
-        void make_response(SimulationResult &result) {
+        void make_response(SimulationResult &result, Antenna antenna) {
             const auto &c = result.config;
-            const auto &antenna = result.receiver.antenna;
             antenna.validate(c.frequencyHz, c.background);
+            require(positive(antenna.reference_power(c.frequencyHz, c.background)),
+                    "Receiver reference power must be positive and finite");
+            // Stage every projection before changing the snapshot. Partial
+            // pattern coverage can fail on the last arrival.
             std::vector<ImpulseTap> paths;
+            std::vector<Complex> coefficients(result.paths.size());
             for (std::size_t i = 0; i < result.paths.size(); ++i) {
-                auto &path = result.paths[i];
+                const auto &path = result.paths[i];
                 if (!path.field) continue;
-                path.coefficient = antenna.receive(-path.field->arrivalDirection, path.field->normalizedField,
-                                                   c.frequencyHz, c.background);
-                paths.push_back({path.field->delay, path.coefficient, path.field->normalizedField, {i}});
+                coefficients[i] = antenna.receive(-path.field->arrivalDirection, path.field->normalizedField,
+                                                  c.frequencyHz, c.background);
+                paths.push_back({path.field->delay, coefficients[i], path.field->normalizedField, {i}});
             }
-            result.impulseResponse = group_taps(std::move(paths), c.frequencyHz, c.delayTolerance);
+            const auto count = paths.size();
+            auto response = group_taps(std::move(paths), c.frequencyHz, c.delayTolerance);
+            for (const auto &tap : response.taps)
+                require(std::isfinite(tap.coefficient.real()) && std::isfinite(tap.coefficient.imag()) &&
+                        tap.field.allFinite(), "Nonfinite coherent sum");
+            result.receiver.antenna = std::move(antenna);
+            result.impulseResponse = std::move(response);
+            for (std::size_t i = 0; i < result.paths.size(); ++i) result.paths[i].coefficient = coefficients[i];
+            result.diagnostics.fieldCount = count;
+            result.diagnostics.tapCount = result.impulseResponse.taps.size();
         }
     } // namespace
 
@@ -72,6 +84,14 @@ namespace rt {
     }
 
     std::vector<Vec3> Path::vertices() const {
+        if (diffraction) {
+            std::vector<Vec3> points{diffraction->tx};
+            if (diffraction->before) points.push_back(diffraction->before->position);
+            points.push_back(diffraction->point);
+            if (diffraction->after) points.push_back(diffraction->after->position);
+            points.push_back(diffraction->rx);
+            return points;
+        }
         const auto &geometry = refinement.geometry;
         std::vector<Vec3> points{refinement.transmitterPosition};
         for (const auto &hit: geometry.reflections) points.push_back(hit.position);
@@ -80,12 +100,17 @@ namespace rt {
     }
 
     SimulationResult solve(const Scene &scene, const Transmitter &tx, const Receiver &rx, const SolverConfig &config) {
+        return solve_compiled(compile_scene(scene), tx, rx, config);
+    }
+
+    SimulationResult solve_compiled(const CompiledScene &compiled, const Transmitter &tx, const Receiver &rx,
+                                    const SolverConfig &config) {
         validate(config);
         require(tx.position.allFinite() && rx.position.allFinite(), "Tx and Rx positions must be finite");
         tx.antenna.validate(config.frequencyHz, config.background);
         rx.antenna.validate(config.frequencyHz, config.background);
+        const auto &scene = compiled.scene();
         SimulationResult result{config, scene, tx, rx};
-        const TraceOptions tracing{config.maxReflections, config.maxDistance};
         auto refinement = config.refinement;
         refinement.maxPathDistance = config.maxDistance;
         auto spreading = config.spreading;
@@ -93,48 +118,23 @@ namespace rt {
         spreading.tMin = refinement.tMin;
         const auto &surfaces = scene.surfaces();
 
-        // Sampled directions plus the exact direct direction; deduplication removes repeats.
-        auto directions = launch_directions(config.rayCount);
-        const Vec3 directOffset = rx.position - tx.position;
-        if (directOffset.norm() > 0) directions.push_back(directOffset.normalized());
-        // A planar reflection sequence has at most one specular solution; curved
-        // sequences keep every discovery seed to find all stationary paths.
-        std::set<std::vector<std::size_t>> convergedPlanar;
-        for (const auto &direction: directions) {
-            TracedRay ray(tx.position, direction);
-            bool received = false;
-            const auto traced = trace_ray(ray, surfaces, rx.position, config.receptionRadius, tracing,
-                                          [&](const TracedRay &candidateRay) {
-                                              received = true;
-                                              std::vector<std::size_t> sequence;
-                                              for (const auto &hit: candidateRay.reflections)
-                                                  sequence.push_back(hit.surfaceIndex);
-                                              const bool planar = std::none_of(
-                                                  sequence.begin(), sequence.end(),
-                                                  [&](auto i) { return curved(surfaces[i]); });
-                                              if (planar && convergedPlanar.contains(sequence)) return;
-                                              const Vec3 seed = sequence.empty() && directOffset.norm() > 0
-                                                                    ? directOffset.normalized() : direction;
-                                              auto refined = refine_path(tx.position, seed, rx.position, surfaces,
-                                                                         sequence, refinement);
-                                              if (planar && refined.status == RefinementStatus::Converged)
-                                                  convergedPlanar.insert(sequence);
-                                              result.candidates.push_back({std::move(refined), candidateRay.vertices});
-                                          });
-            const auto status = received ? TraceStatus::Received : traced.status;
-            ++result.traceStatusCounts[static_cast<std::size_t>(status)];
-        }
-
-        std::vector<RefinementResult> trials;
-        for (const auto &candidate: result.candidates) trials.push_back(candidate.refinement);
+        detail::discover(result, compiled, refinement);
+        auto &stats = result.diagnostics;
+        stats.candidateCount = result.candidates.size();
+        for (const auto &candidate: result.candidates)
+            ++stats.refinementStatusCounts[static_cast<std::size_t>(candidate.refinement.status)];
+        stats.convergedCount = stats.refinementStatusCounts[static_cast<std::size_t>(RefinementStatus::Converged)];
         FieldOptions fieldOptions{config.frequencyHz, config.background, config.sourceReference};
-        for (auto index: deduplicate_paths(trials, config.deduplication)) {
+        const auto unique = detail::unique_candidates(result.candidates, config.deduplication);
+        stats.duplicateCount = stats.convergedCount - unique.size();
+        for (auto index: unique) {
             Path path;
             path.candidate = index;
-            path.refinement = trials[index];
+            path.refinement = result.candidates[index].refinement;
             const auto sequence = sequence_of(path.refinement.geometry);
-            path.spreading = calculate_spreading(tx.position, path.refinement.launchDirection, rx.position, surfaces,
-                                                 sequence, spreading);
+            path.spreading = detail::spread(tx.position, path.refinement.launchDirection, rx.position,
+                                            {surfaces, &compiled}, sequence, spreading);
+            ++stats.spreadingStatusCounts[static_cast<std::size_t>(path.spreading.status)];
             path.sourceField = tx.antenna.farfield(path.refinement.launchDirection, config.frequencyHz,
                                                    config.background) / spreading.referenceDistance;
             if (path.spreading.status == SpreadingStatus::Valid)
@@ -142,12 +142,18 @@ namespace rt {
                                                fieldOptions);
             result.paths.push_back(std::move(path));
         }
-        make_response(result);
+        if (config.maxDiffractions) append_diffractions(result, compiled);
+        make_response(result, rx.antenna);
         return result;
     }
 
     void set_receiver_antenna(SimulationResult &result, const Antenna &antenna) {
-        result.receiver.antenna = antenna;
-        make_response(result);
+        make_response(result, antenna);
+    }
+
+    SimulationResult with_receiver(const SimulationResult &result, const Antenna &antenna) {
+        auto updated = result;
+        set_receiver_antenna(updated, antenna);
+        return updated;
     }
 } // namespace rt

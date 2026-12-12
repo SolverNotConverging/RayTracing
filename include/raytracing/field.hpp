@@ -8,6 +8,7 @@ namespace rt {
         double frequencyHz = 77e9;
         Material background; // homogeneous, lossless dielectric
         double sourceReference = 1.0; // common normalization for all launch directions
+        bool includePropagationPhase = true; // false when the sweep engine applies it in bulk
     };
 
     // Fresnel reflection at one hit; see Fresnel for the s/p conventions.

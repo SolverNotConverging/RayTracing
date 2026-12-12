@@ -4,7 +4,8 @@ execute_process(COMMAND "${Python_EXECUTABLE}" -m pybind11 --cmakedir
 find_package(pybind11 3.0 CONFIG REQUIRED)
 
 pybind11_add_module(_core MODULE
-        bindings/module.cpp bindings/common.cpp bindings/point_ray.cpp bindings/beam.cpp)
+        bindings/module.cpp bindings/common.cpp bindings/point_ray.cpp bindings/beam.cpp
+        bindings/channel.cpp bindings/layers.cpp)
 target_link_libraries(_core PRIVATE RayTracing::RayTracing)
 target_compile_definitions(_core PRIVATE RAYTRACING_VERSION="${PROJECT_VERSION}")
 install(TARGETS _core LIBRARY DESTINATION raytracing RUNTIME DESTINATION raytracing)

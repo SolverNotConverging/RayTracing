@@ -34,6 +34,7 @@ namespace rt {
     struct TraceOptions {
         int maxReflections = 8;
         double maxDistance = 20.0;
+        double tMin = 1e-8;
     };
 
     struct TraceResult {

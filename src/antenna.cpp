@@ -1,8 +1,14 @@
 #include <raytracing/antenna.hpp>
+#include "quadrature.hpp"
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
+#include <functional>
 #include <fstream>
+#include <map>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 
@@ -26,9 +32,11 @@ namespace rt {
         struct Reader {
             std::ifstream input;
             std::istringstream row;
+            std::uintmax_t bytes;
 
             explicit Reader(const std::filesystem::path &p) : input(p) {
                 if (!input) throw std::runtime_error("Cannot open farfield file: " + p.string());
+                bytes = std::filesystem::file_size(p);
             }
 
             std::string token() {
@@ -43,8 +51,22 @@ namespace rt {
                 return value;
             }
 
-            double number() { return std::stod(token()); }
-            std::size_t count() { return static_cast<std::size_t>(number()); }
+            static double parse(const std::string &value) {
+                std::size_t used;
+                const double result = std::stod(value, &used);
+                require(used == value.size() && std::isfinite(result), "Invalid farfield number");
+                return result;
+            }
+            double number() { return parse(token()); }
+            std::size_t count() {
+                const double value = number();
+                require(value >= 1 && value <= bytes && value == std::floor(value), "Invalid farfield count");
+                return static_cast<std::size_t>(value);
+            }
+            void grid(std::size_t nf, std::size_t nt, std::size_t np) const {
+                // Even the shortest possible text sample requires at least four bytes.
+                require(nt >= 2 && np >= 2 && nf <= bytes / 4 / nt / np, "Invalid farfield grid dimensions");
+            }
             Vec3 vec() {
                 const double x = number(), y = number(), z = number();
                 return {x, y, z};
@@ -69,6 +91,7 @@ namespace rt {
         };
 
         Interval bracket(const std::vector<double> &axis, double value) {
+            require(!axis.empty() && std::isfinite(value), "Missing farfield axis or nonfinite coordinate");
             const double tolerance = 1e-10 * std::max({1.0, std::abs(axis.front()), std::abs(axis.back())});
             if (value < axis.front() - tolerance || value > axis.back() + tolerance)
                 throw std::out_of_range("Requested direction/frequency is outside farfield coverage");
@@ -82,6 +105,7 @@ namespace rt {
 
         Interval phi_bracket(const FarfieldPattern &p, double phi) {
             const auto &axis = p.phiDegrees;
+            require(axis.size() >= 2, "A farfield grid needs at least two azimuths");
             phi = std::fmod(phi - axis.front() + 720.0, 360.0) + axis.front();
             if (phi <= axis.back()) return bracket(axis, phi);
             const double wrap = axis.front() + 360;
@@ -95,12 +119,12 @@ namespace rt {
         }
 
         Vec3C interpolate(const FarfieldPattern &p, const Vec3 &d, double f) {
-            const double theta = std::acos(std::clamp(d.z(), -1.0, 1.0)) * 180 / pi;
+            const double theta = std::atan2(std::hypot(d.x(), d.y()), d.z()) * 180 / pi;
             const double phi = std::atan2(d.y(), d.x()) * 180 / pi;
             const auto ti = bracket(p.thetaDegrees, theta), pi_ = phi_bracket(p, phi), fi = frequency_bracket(p, f);
             const auto angular = [&](std::size_t frequency) -> Vec3C {
                 const auto at = [&](std::size_t ph, std::size_t th) -> const Vec3C & {
-                    return p.coefficients[(frequency * p.phiDegrees.size() + ph) * p.thetaDegrees.size() + th];
+                    return p.coefficients.at((frequency * p.phiDegrees.size() + ph) * p.thetaDegrees.size() + th);
                 };
                 const Vec3C a = (1 - ti.weight) * at(pi_.a, ti.a) + ti.weight * at(pi_.a, ti.b);
                 const Vec3C b = (1 - ti.weight) * at(pi_.b, ti.a) + ti.weight * at(pi_.b, ti.b);
@@ -111,32 +135,78 @@ namespace rt {
             return value - dc.dot(value) * dc; // keep transverse after Cartesian interpolation
         }
 
-        // Gauss-Legendre nodes and weights on [-1, 1].
-        std::pair<std::vector<double>, std::vector<double>> gauss_legendre(std::size_t n) {
-            std::vector<double> x(n), w(n);
-            for (std::size_t i = 0; i < (n + 1) / 2; ++i) {
-                double z = std::cos(pi * (static_cast<double>(i) + 0.75) / (static_cast<double>(n) + 0.5));
-                double derivative = 0;
-                for (int iteration = 0; iteration < 100; ++iteration) {
-                    double p0 = 1, p1 = 0;
-                    for (std::size_t k = 1; k <= n; ++k) {
-                        const double p2 = p1;
-                        p1 = p0;
-                        p0 = ((2.0 * k - 1.0) * z * p1 - (k - 1.0) * p2) / static_cast<double>(k);
-                    }
-                    derivative = static_cast<double>(n) * (z * p0 - p1) / (z * z - 1.0);
-                    const double step = p0 / derivative;
-                    z -= step;
-                    if (std::abs(step) < 1e-15) break;
+        double sinc(double x) { return std::abs(x) < 1e-8 ? 1 - x * x / 6 : std::sin(x) / x; }
+
+        // Only thin wires and apertures require angular quadrature. The key contains
+        // every scalar that enters the integral. Rotating the pattern or changing
+        // its global phase leaves total power unchanged.
+        using PowerKey = std::array<double, 6>; // k, eta, length/width, height (0 = wire), |Ix|², |Iy|²
+
+        double integrated_power(const PowerKey &key, std::size_t order) {
+            const auto [k, eta, width, height, ex2, ey2] = key;
+            const auto [nodes, weights] = detail::gauss_legendre(order);
+            double power = 0;
+            if (height == 0) {
+                // A wire is axisymmetric and symmetric across the equator.
+                const double half = k * width / 2;
+                for (std::size_t i = 0; i < order; ++i) {
+                    const double z = (nodes[i] + 1) / 2;
+                    const double shape = (std::cos(half * z) - std::cos(half)) /
+                                         (std::sqrt(1 - z * z) * std::sin(half));
+                    power += weights[i] * shape * shape;
                 }
-                x[i] = -z;
-                x[n - 1 - i] = z;
-                w[i] = w[n - 1 - i] = 2.0 / ((1.0 - z * z) * derivative * derivative);
+                return power * eta * ex2 / (4 * pi);
             }
-            return {x, w};
+            // Aperture: front hemisphere only. Summing four quadrants cancels
+            // the xy cross term exactly, including for elliptical polarization.
+            std::vector<double> cx(order), cy(order);
+            for (std::size_t j = 0; j < order; ++j) {
+                const double phi = pi * (j + 0.5) / (2 * order);
+                cx[j] = std::cos(phi);
+                cy[j] = std::sin(phi);
+            }
+            for (std::size_t i = 0; i < order; ++i) {
+                const double z = (nodes[i] + 1) / 2, rho = std::sqrt(1 - z * z);
+                double ring = 0;
+                for (std::size_t j = 0; j < order; ++j) {
+                    const double x = rho * cx[j], y = rho * cy[j];
+                    const double shape = sinc(k * width * x / 2) * sinc(k * height * y / 2);
+                    ring += shape * shape * (ex2 * (x * x + z * z) + ey2 * (y * y + z * z));
+                }
+                power += weights[i] * ring;
+            }
+            const double scale = k * width * height / (2 * pi);
+            return power * scale * scale * pi / (2 * eta * order);
         }
 
-        double sinc(double x) { return std::abs(x) < 1e-8 ? 1 - x * x / 6 : std::sin(x) / x; }
+        double cached_power(const PowerKey &key) {
+            static std::map<PowerKey, double> cache;
+            static std::mutex mutex;
+            require(std::all_of(key.begin(), key.end(), [](double v) { return std::isfinite(v); }),
+                    "Nonfinite antenna power parameter");
+            {
+                std::scoped_lock lock(mutex);
+                if (const auto hit = cache.find(key); hit != cache.end()) return hit->second;
+            }
+            const double wavelengths = key[0] * std::max(key[2], key[3]) / (2 * pi);
+            constexpr std::size_t limit = 4096;
+            if (wavelengths > limit / 4) throw std::out_of_range("Antenna exceeds power quadrature resolution");
+            std::size_t order = std::max<std::size_t>(16, static_cast<std::size_t>(std::ceil(2 * wavelengths)));
+            double previous = integrated_power(key, order);
+            // Integrate outside the lock so independent links can run concurrently.
+            while (order < limit) {
+                order = std::min(2 * order, limit);
+                const double power = integrated_power(key, order);
+                if (positive(power) && std::abs(power - previous) <= 1e-7 * power) {
+                    std::scoped_lock lock(mutex);
+                    if (cache.size() >= 4096) cache.erase(cache.begin());
+                    cache.emplace(key, power);
+                    return power;
+                }
+                previous = power;
+            }
+            throw std::runtime_error("Antenna power quadrature did not converge");
+        }
 
         Vec3C isotropic_vector(const Vec3 &d, Polarization polarization) {
             // Retain small transverse components when d.z() rounds to +/-1.
@@ -154,12 +224,16 @@ namespace rt {
     } // namespace
 
     Antenna &Antenna::rotate(const Vec3 &worldAxis, double angleDegrees) {
+        require(worldAxis.allFinite() && worldAxis.norm() > 0 && std::isfinite(angleDegrees),
+                "Antenna rotation needs a finite nonzero axis and finite angle");
         orientation = Eigen::AngleAxisd(angleDegrees * pi / 180.0, worldAxis.normalized()).toRotationMatrix() *
                       orientation;
         return *this;
     }
 
     void Antenna::validate(double f, const Material &medium) const {
+        require(positive(f) && std::isfinite(receiveCalibration.real()) && std::isfinite(receiveCalibration.imag()),
+                "Antenna frequency must be positive and calibration finite");
         require((orientation.transpose() * orientation - Eigen::Matrix3d::Identity()).norm() <= 1e-10 &&
                 std::abs(orientation.determinant() - 1) <= 1e-10, "Antenna orientation must be a rotation matrix");
         const double k = wavenumber(f) * medium.index(f).real();
@@ -176,17 +250,19 @@ namespace rt {
                        },
                        [](const RectangularAperture &m) {
                            require(positive(m.width) && positive(m.height) &&
-                                   std::abs(m.fieldX) + std::abs(m.fieldY) > 0,
+                                   positive(std::abs(m.fieldX) + std::abs(m.fieldY)),
                                    "Aperture needs positive dimensions and a nonzero field");
                        },
                        [f](const Pattern &p) {
-                           require(p != nullptr, "Imported antenna has no pattern");
+                           require(p != nullptr && p->thetaDegrees.size() >= 2 && p->phiDegrees.size() >= 2 &&
+                                   !p->frequenciesHz.empty(), "Imported antenna has no usable grid");
                            if (!p->frequencyIndependent) bracket(p->frequenciesHz, f);
                        },
                    }, model);
     }
 
     Vec3C Antenna::farfield(const Vec3 &world, double f, const Material &medium) const {
+        require(std::abs(world.squaredNorm() - 1.0) < 1e-8, "Antenna direction must be a unit vector");
         const Vec3 d = orientation.transpose() * world;
         const double k = wavenumber(f) * medium.index(f).real();
         const double eta = medium.impedance(f).real();
@@ -215,7 +291,10 @@ namespace rt {
                                                       sinc(k * m.width * d.x() / 2) * sinc(k * m.height * d.y() / 2) *
                                                       dc.cross(z.cross(e));
                                            },
-                                           [&](const Pattern &p) -> Vec3C { return interpolate(*p, d, f); },
+                                           [&](const Pattern &p) -> Vec3C {
+                                               require(p != nullptr, "Imported antenna has no pattern");
+                                               return interpolate(*p, d, f);
+                                           },
                                        }, model);
         return orientation.cast<Complex>() * local;
     }
@@ -223,12 +302,13 @@ namespace rt {
     double Antenna::reference_power(double f, const Material &medium) const {
         const double eta = medium.impedance(f).real();
         if (const auto *pattern = std::get_if<Pattern>(&model)) {
+            require(*pattern != nullptr, "Imported antenna has no pattern");
             const auto &p = **pattern;
             const auto &powers = receivePowerReference == PowerReference::Accepted ? p.acceptedPower
                                  : receivePowerReference == PowerReference::Radiated ? p.radiatedPower
                                  : p.stimulatedPower;
             const auto fi = frequency_bracket(p, f);
-            const double power = (1 - fi.weight) * powers[fi.a] + fi.weight * powers[fi.b];
+            const double power = (1 - fi.weight) * powers.at(fi.a) + fi.weight * powers.at(fi.b);
             require(positive(power), "Receiving with an imported pattern needs a positive power reference");
             return power;
         }
@@ -237,38 +317,35 @@ namespace rt {
             const double k = wavenumber(f) * medium.index(f).real();
             return eta * k * k * m->effectiveLength * m->effectiveLength * std::norm(m->current) / (12 * pi);
         }
-        // Integrate |rE|^2 / (2 eta) over the sphere: Gauss-Legendre in cos(theta) on
-        // each hemisphere (apertures are discontinuous at the horizon) and the
-        // trapezoidal rule in azimuth.
-        constexpr std::size_t thetaNodes = 128, phiNodes = 256;
-        const auto [nodes, weights] = gauss_legendre(thetaNodes);
-        double power = 0;
-        for (double hemisphere: {-1.0, 1.0})
-            for (std::size_t i = 0; i < thetaNodes; ++i) {
-                const double z = 0.5 * hemisphere * (nodes[i] + 1.0);
-                const double rho = std::sqrt(std::max(0.0, (1.0 - z) * (1.0 + z)));
-                double ring = 0;
-                for (std::size_t j = 0; j < phiNodes; ++j) {
-                    const double phi = 2 * pi * (static_cast<double>(j) + 0.5) / phiNodes;
-                    const Vec3 local(rho * std::cos(phi), rho * std::sin(phi), z);
-                    ring += farfield((orientation * local).normalized(), f, medium).squaredNorm();
-                }
-                power += 0.5 * weights[i] * ring * (2 * pi / phiNodes);
-            }
-        return power / (2 * eta);
+        validate(f, medium);
+        const double k = wavenumber(f) * medium.index(f).real();
+        if (const auto *wire = std::get_if<ThinWireDipole>(&model))
+            return cached_power({k, eta, wire->length, 0, std::norm(wire->feedCurrent), 0});
+        const auto &aperture = std::get<RectangularAperture>(model);
+        return cached_power({k, eta, aperture.width, aperture.height,
+                             std::norm(aperture.fieldX), std::norm(aperture.fieldY)});
     }
 
     Complex Antenna::receive(const Vec3 &look, const Vec3C &field, double f, const Material &medium) const {
+        require(std::abs(look.squaredNorm() - 1.0) < 1e-8 && field.allFinite(),
+                "Antenna receive needs a unit look direction and finite incident field");
         Vec3C weight;
-        if (const auto *m = std::get_if<Isotropic>(&model))
-            weight = orientation.cast<Complex>() * isotropic_vector(orientation.transpose() * look, m->polarization);
-        else
+        if (const auto *m = std::get_if<Isotropic>(&model)) {
+            require(nonzero(m->amplitude) && positive(f), "Isotropic receive needs an amplitude and frequency");
+            // Normalize magnitude only. As for the other reciprocal patterns,
+            // a complex phase reference must survive swapping Tx and Rx.
+            weight = (m->amplitude / std::abs(m->amplitude)) *
+                     (orientation.cast<Complex>() * isotropic_vector(orientation.transpose() * look, m->polarization));
+        } else
             weight = farfield(look, f, medium) *
                      std::sqrt(4 * pi / (2 * medium.impedance(f).real() * reference_power(f, medium)));
         return receiveCalibration * (weight.transpose() * field).value();
     }
 
     Antenna load_farfield(const std::filesystem::path &path, const FarfieldImportOptions &options) {
+        require(std::isfinite(options.scale) && options.scale != 0 &&
+                std::isfinite(options.inputPower) && options.inputPower >= 0,
+                "Farfield scale must be finite and nonzero and input power finite and nonnegative");
         Reader r(path);
         auto p = std::make_shared<FarfieldPattern>();
         p->source = path.filename().string();
@@ -293,6 +370,7 @@ namespace rt {
             }
             for (std::size_t f = 0; f < nf; ++f) {
                 const auto np = r.count(), nt = r.count();
+                r.grid(nf, nt, np);
                 if (f == 0) {
                     p->thetaDegrees.resize(nt);
                     p->phiDegrees.resize(np);
@@ -305,6 +383,8 @@ namespace rt {
                         const double tr = r.number(), ti = r.number(), pr = r.number(), pi_ = r.number();
                         if (f == 0 && ph == 0) p->thetaDegrees[th] = theta;
                         if (f == 0 && th == 0) p->phiDegrees[ph] = phi;
+                        require(p->thetaDegrees[th] == theta && p->phiDegrees[ph] == phi,
+                                "CST rows must use the same angular grid at each frequency");
                         p->coefficients.push_back(convert(theta, phi, {tr, ti}, {pr, pi_}));
                     }
             }
@@ -313,6 +393,7 @@ namespace rt {
             const auto nt = r.count();
             const double ps = r.number(), pe = r.number();
             const auto np = r.count();
+            r.grid(1, nt, np);
             for (std::size_t t = 0; t < nt; ++t) p->thetaDegrees.push_back(ts + (te - ts) * t / (nt - 1));
             for (std::size_t ph = 0; ph < np; ++ph) p->phiDegrees.push_back(ps + (pe - ps) * ph / (np - 1));
             // Either a "Frequencies n" header with Frequency blocks, or one frequency-independent block.
@@ -320,6 +401,7 @@ namespace rt {
             std::size_t nf = 1;
             if (lower(next) == "frequencies") nf = r.count();
             else p->frequencyIndependent = true;
+            r.grid(nf, nt, np);
             p->coefficients.resize(nf * nt * np);
             for (std::size_t f = 0; f < nf; ++f) {
                 if (p->frequencyIndependent) p->frequenciesHz.push_back(0);
@@ -329,7 +411,7 @@ namespace rt {
                 }
                 for (std::size_t th = 0; th < nt; ++th)
                     for (std::size_t ph = 0; ph < np; ++ph) {
-                        const double tr = p->frequencyIndependent && th == 0 && ph == 0 ? std::stod(next) : r.number();
+                        const double tr = p->frequencyIndependent && th == 0 && ph == 0 ? Reader::parse(next) : r.number();
                         const double ti = r.number(), pr = r.number(), pi_ = r.number();
                         p->coefficients[(f * np + ph) * nt + th] =
                                 convert(p->thetaDegrees[th], p->phiDegrees[ph], {tr, ti}, {pr, pi_});
@@ -340,9 +422,19 @@ namespace rt {
             }
         } else
             throw std::invalid_argument("Expected a CST .ffs or HFSS .ffd file");
+        const auto increasing = [](const std::vector<double> &axis) {
+            return std::adjacent_find(axis.begin(), axis.end(), std::greater_equal<>()) == axis.end();
+        };
+        require(increasing(p->thetaDegrees) && p->thetaDegrees.front() >= 0 && p->thetaDegrees.back() <= 180 &&
+                increasing(p->phiDegrees) && p->phiDegrees.back() - p->phiDegrees.front() <= 360 &&
+                increasing(p->frequenciesHz) && (p->frequencyIndependent || positive(p->frequenciesHz.front())),
+                "Expected increasing farfield axes, theta in [0,180] and at most one azimuth revolution");
+        require(std::all_of(p->coefficients.begin(), p->coefficients.end(), [](const auto &v) { return v.allFinite(); }),
+                "Nonfinite farfield coefficient");
         Antenna antenna{Pattern(p)};
         antenna.receivePowerReference = options.receivePowerReference;
         if (options.useExportAxes) antenna.orientation = p->exportOrientation;
+        antenna.validate(p->frequencyIndependent ? 1.0 : p->frequenciesHz.front());
         return antenna;
     }
 } // namespace rt

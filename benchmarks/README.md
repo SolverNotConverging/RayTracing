@@ -2,8 +2,72 @@
 
 These tests validate electromagnetic field accuracy, geometrical spreading,
 caustic phase, energy accounting, and convergence against independent analytical
-solutions. They exercise the native C++ implementation directly and through the
-public Python beam API. They do not measure execution speed.
+solutions. They exercise the native C++ implementation directly and through
+the Python APIs. A separate [channel benchmark](channel_performance.py)
+compares geometry queries and CPU or CUDA spectrum evaluation. New measurements
+default to the ignored `build/benchmarks/` directory. The figures and CSV files
+linked below belong to the archived 1.0.1 run.
+
+## Channel accuracy and performance
+
+[test_images.cpp](../tests/cpp/test_images.cpp) checks 19,440 monostatic PEC
+wall cases across 360 orientations, 18 distances from 1 to 9.5 m and three
+launch budgets. The planar image calculation must recover one return without
+sampled rays. Its delay must agree with `2R/c` within 0.1 ps and its complex
+coefficient within 10⁻⁶ relative error. The test also checks reciprocal paths,
+mesh seams, physical edges, mixed curved and planar scenes, and BVH queries
+against a linear scan. The compiled solver uses analytic bundle transport for
+curved reflections. The low-level `calculate_spreading` routine provides an
+independent finite-difference comparison.
+
+Use the intended installed wheel and run from the repository root.
+
+```sh
+python benchmarks/channel_performance.py --quick --backend cpu
+python benchmarks/channel_performance.py --threads 8 --repeats 3 --backend auto
+```
+
+The default report is `build/benchmarks/channel-performance.json`. Each run
+replaces that file. Use `--output PATH` for separate reports and
+`--cmake-cache PATH` to record compiler versions, release flags and the
+generator from the exact extension build's `CMakeCache.txt`. The script records
+the checked-out revision and dirty flag separately from the loaded extension's
+path, version and SHA-256. It also records host information, settings, seed,
+GPU probe time and available GPU details.
+
+| Measurement | Full workload |
+| --- | --- |
+| Scene compilation and point solve | 0, 16, 128 and 1,024 spheres with linear or BVH traversal and a 2,000-ray budget. Both modes build topology. Only the traversal strategy changes. |
+| Curvature and edge search | A centred and a 5 mm offset receiver in the open tube, plus 1, 8 and 32 finite conducting screens with first-order diffraction. |
+| Antenna and geometry | Single receive projections for three antenna types and a six-wall PEC room with zero to three reflections. |
+| Wideband solve | A prepared path set, a sampled CIR, and a batch of 128 receivers in the room. The batch reuses the compiled scene and computes two-bounce matched-port channels over 1,024 tones at 1 MHz spacing around 77 GHz. |
+| Frozen taps | Seeded synthetic complex taps with 16 × 1,024, 1,024 × 1,024 and 4,096 × 4,096 path-by-tone sizes. Nine tones are also checked against a direct NumPy sum. |
+
+The script times the first call to each case separately and reports the
+median of warm repetitions. Each timing includes the Python call and return
+conversion. CUDA timings include allocation, transfers and synchronization.
+The first call may share caches with earlier cases. The process RSS records
+the cumulative host memory high-water mark. Output byte counts cover the
+returned complex samples. Neither is a measure of GPU memory use.
+
+The benchmark always includes a serial CPU reference. `--backend auto` adds
+an explicit CUDA comparison if the loaded extension can use a device.
+`--backend cuda` requires a device. Use `--backend cpu` on CPU-only systems.
+Compare CUDA with the requested threaded CPU configuration on the same workload.
+The reported `speedup_vs_serial` uses one CPU thread as its denominator for
+throughput. CUDA accelerates phase and coherent summation. Full link timings
+also include CPU geometry, interaction physics and data conversion.
+
+The run fails on changed BVH diagnostics, delay mismatches over 0.1 ps or
+peak-normalized complex error above 10⁻⁶. The latter divides the maximum
+absolute difference by the maximum reference magnitude, falling back to
+absolute error for an all-zero reference. Timing has no pass threshold.
+
+The [validation workflow](../.github/workflows/validation.yml) builds the
+native suite and standalone CMake consumers on Ubuntu and Windows. Separate
+Ubuntu jobs install fresh minimal and visualization wheels in isolated
+environments, run pytest outside the source tree and exercise the quick CPU
+benchmark. The visualization job uses Agg and a virtual display.
 
 ## Geometry overview
 
@@ -106,20 +170,22 @@ python benchmarks/beam_transport.py
 python benchmarks/plot_geometries.py
 ```
 
-The beam outputs go to `benchmarks/numerical_audit/beams/` and the illustration
-to `benchmarks/figures/geometries.png`, independent of the working directory.
-Both scripts accept `--output PATH`. Rerunning replaces their named output files.
+The beam outputs go to `build/benchmarks/beams/` and the illustration to
+`build/benchmarks/figures/geometries.png`, independent of the working directory.
+Both scripts accept `--output DIRECTORY`. To refresh the saved examples explicitly,
+pass `--output benchmarks/numerical_audit/beams` to the beam script or
+`--output benchmarks/figures` to the plotting script.
 
 For the native benchmark, configure a C++20 Release build with Eigen3 and CMake
 4.2+ (on Windows, use the project's MSVC/vcpkg build environment):
 
 ```sh
 cmake -S . -B build/benchmarks -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-cmake --build build/benchmarks --config Release --target test_spreading
-ctest --test-dir build/benchmarks -C Release -R "^spreading$" --output-on-failure
+cmake --build build/benchmarks --config Release --target test_spreading test_images
+ctest --test-dir build/benchmarks -C Release -R "^(spreading|images)$" --output-on-failure
 ```
 
-CTest writes to `benchmarks/numerical_audit/spreading/`. You can also run the
+CTest writes to `build/benchmarks/tests/cpp/spreading/` for this build. You can also run the
 `test_spreading` executable directly with an output directory argument. Its
 standalone default remains `analytical-spreading` in the current working directory.
 The Python suite is also exercised by
@@ -151,3 +217,35 @@ All tests use SI units and the `exp(-i omega t)` convention. Gaussian transport
 assumes paraxial beams, isotropic homogeneous regions and weak loss. Edge diffraction
 and aperture clipping are outside this model; geometrical-optics fields at exact
 point-ray caustics are undefined and are rejected by the diagnostic checks.
+
+## Compare an independent complex sweep
+
+Use [compare_channel.py](compare_channel.py) with a calibrated measurement or
+full-wave result and an exported single-link response from
+`channel.save("simulation.npz")`. The CSV header must be exactly
+`frequency_hz,real,imag`. Supply real and imaginary components in linear units
+on the same increasing, uniform grid of absolute frequencies as the simulation.
+Use `matched_port` for a dimensionless port transfer or `field` for the projected
+peak field in V/m. Convert both inputs to the same `exp(-i omega t)` convention,
+polarization and reference planes before comparison.
+
+```sh
+python benchmarks/compare_channel.py measured.csv simulation.npz --quantity matched_port --window hann --floor-db -40 --output build/comparison.json
+```
+
+The JSON includes both file hashes, grid and window settings, absolute RMS and
+maximum complex residuals, and the residual L2 norm divided by the reference L2
+norm. The tool applies no gain, phase, delay fit or frequency interpolation.
+`--reference-plane` checks a supplied label against the archive when available.
+The CSV carries no calibration metadata, so physical alignment must be established
+independently. Use a separate calibration fixture and hold out the test scene.
+
+Both spectra use the same unit-peak delay transform, time origin
+(`--time-origin-s`, default zero) and optional `--nfft` padding. The first arrival
+is the earliest sample above the common power gate, by default 40 dB below the
+stronger of the two CIR peaks. The RMS spread uses all retained samples.
+Differences are simulation minus reference. A missing arrival or a zero reference
+norm yields `null` for the affected metrics. Window sidelobes, noise and periodic
+wraparound can shift these sampled estimates. Choose a time origin and frequency
+spacing that place both responses inside one delay period. This comparison
+reports errors without assigning a pass threshold.

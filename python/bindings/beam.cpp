@@ -5,9 +5,6 @@ using namespace rt::beam;
 using rt::Antenna, rt::Complex, rt::Material, rt::Vec3, rt::Vec3C;
 
 namespace {
-    using Points = Eigen::Matrix<double, Eigen::Dynamic, 3, Eigen::RowMajor>;
-    using Fields = Eigen::Matrix<Complex, Eigen::Dynamic, 3, Eigen::RowMajor>;
-
     // Accept a scalar or a pair for per-axis values.
     Eigen::Vector2d pair(const py::object &value) {
         if (py::isinstance<py::float_>(value) || py::isinstance<py::int_>(value))
@@ -52,6 +49,8 @@ void bind_beam(py::module_ &root) {
             .def(py::init<Material, double>(), "background"_a = Material{}, "tolerance"_a = 1e-8)
             .def("add_volume", &Scene::add_volume, "shape"_a, "material"_a)
             .def("add_surface", &Scene::add_surface, "shape"_a, "material"_a)
+            .def("compiled", &Scene::compiled, py::call_guard<py::gil_scoped_release>(),
+                 "Return a scene snapshot with a reusable face BVH and sheet topology.")
             .def("add_termination", &Scene::add_termination, "shape"_a, "volume"_a = false,
                  "on"_a = Termination::Entry)
             .def("region_at", &Scene::region_at, "point"_a)
@@ -72,10 +71,12 @@ void bind_beam(py::module_ &root) {
             .def_readwrite("field", &State::field).def_readwrite("region", &State::region)
             .def_readwrite("power", &State::power).def_readwrite("distance", &State::distance)
             .def_readwrite("optical_path", &State::opticalPath).def_readonly("history", &State::history)
+            .def_readonly("wavevector", &State::wavevector, "Complex k/k0 after refraction or reflection.")
             .def_readonly("branch", &State::branch).def_readonly("parent", &State::parent);
     m.def("propagate", &propagate, "state"_a, "distance"_a, "material"_a, "frequency_hz"_a);
     py::class_<Segment>(m, "Segment")
-            .def_readonly("state", &Segment::state).def_readonly("length", &Segment::length)
+            .def_property_readonly("state", [](const Segment &s) { return s.state; })
+            .def_readonly("length", &Segment::length)
             .def_readonly("material", &Segment::material).def_readonly("frequency_hz", &Segment::frequencyHz)
             .def("field_at", &Segment::field_at, "point"_a)
             .def("radii", &Segment::radii, "distance"_a = 0.0);
@@ -148,7 +149,8 @@ void bind_beam(py::module_ &root) {
             .def_readonly("position", &Terminal::position).def_readonly("power", &Terminal::power)
             .def_readonly("history", &Terminal::history);
     py::class_<Simulation>(m, "Simulation")
-            .def_readonly("config", &Simulation::config).def_readonly("scene", &Simulation::scene)
+            .def_property_readonly("config", [](const Simulation &s) { return s.config; })
+            .def_property_readonly("scene", [](const Simulation &s) { return s.scene; })
             .def_readonly("segments", &Simulation::segments).def_readonly("terminals", &Simulation::terminals)
             .def_readonly("warnings", &Simulation::warnings)
             .def_readonly("launched_power", &Simulation::launchedPower)
@@ -157,13 +159,15 @@ void bind_beam(py::module_ &root) {
             .def("field_at", &Simulation::field_at, "point"_a, py::call_guard<py::gil_scoped_release>())
             .def("impulse_response", &Simulation::impulse_response, "point"_a, "analyzer"_a = Vec3C::UnitX(),
                  "delay_tolerance"_a = 1e-13, py::call_guard<py::gil_scoped_release>())
-            .def("fields_at", [](const Simulation &s, const Points &points) {
-                py::gil_scoped_release release;
-                Fields values(points.rows(), 3);
-                for (Eigen::Index i = 0; i < points.rows(); ++i)
-                    values.row(i) = s.field_at(points.row(i).transpose()).transpose();
-                return values;
-            }, "points"_a, "Complex E at each row of an (N, 3) array.")
+            .def("fields_at", &Simulation::sample_grid, "points"_a, "threads"_a = 0,
+                 py::call_guard<py::gil_scoped_release>(), "Complex E at each row of an (N, 3) array.")
+            .def("aperture_field", &Simulation::aperture_field, "aperture"_a, "order"_a = 8, "threads"_a = 0,
+                 py::call_guard<py::gil_scoped_release>(),
+                 "Coherent mean E in V/m, using order Gauss-Legendre samples per rectangle axis.")
+            .def("aperture_response", &Simulation::aperture_response, "aperture"_a,
+                 "analyzer"_a = Vec3C::UnitX(), "order"_a = 8, "threads"_a = 0,
+                 py::call_guard<py::gil_scoped_release>(),
+                 "Hermitian projection of the coherent mean field onto a unit analyzer.")
             .def("power_balance", &Simulation::power_balance);
 
     // Sources run under the GIL (aperture callbacks may be Python); transport runs without it.

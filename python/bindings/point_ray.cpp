@@ -16,6 +16,7 @@ namespace {
 void bind_point_ray(py::module_ &m) {
     py::class_<Scene>(m, "Scene", "Reflecting surfaces for the point-ray solver.")
             .def(py::init<>())
+            .def("copy", [](const Scene &s) { return s; })
             .def("add", &Scene::add, "surface"_a, "material"_a = Material::pec(),
                  "Add a surface; returns its index in paths.")
             .def_property_readonly("surfaces", &Scene::surfaces)
@@ -51,9 +52,12 @@ void bind_point_ray(py::module_ &m) {
             .def_readwrite("position_tolerance", &DeduplicationOptions::positionTolerance)
             .def_readwrite("angle_tolerance", &DeduplicationOptions::angleTolerance)
             .def_readwrite("length_tolerance", &DeduplicationOptions::lengthTolerance);
+    const SolverConfig defaults;
     py::class_<SolverConfig>(m, "SolverConfig")
             .def(py::init([](double frequencyHz, std::size_t rayCount, int maxReflections, double maxDistance,
-                             double receptionRadius, Material background) {
+                             double receptionRadius, Material background, int maxImageOrder,
+                             std::size_t imageBudget, int maxDiffractions, double delayTolerance,
+                             double sourceReference, bool mixedDiffraction) {
                      SolverConfig c;
                      c.frequencyHz = frequencyHz;
                      c.rayCount = rayCount;
@@ -61,9 +65,24 @@ void bind_point_ray(py::module_ &m) {
                      c.maxDistance = maxDistance;
                      c.receptionRadius = receptionRadius;
                      c.background = std::move(background);
+                     c.maxImageOrder = maxImageOrder;
+                     c.imageBudget = imageBudget;
+                     c.maxDiffractions = maxDiffractions;
+                     c.mixedDiffraction = mixedDiffraction;
+                     c.delayTolerance = delayTolerance;
+                     c.sourceReference = sourceReference;
                      return c;
-                 }), "frequency_hz"_a = 77e9, "ray_count"_a = 2000, "max_reflections"_a = 8, "max_distance"_a = 20.0,
-                 "reception_radius"_a = 0.12, "background"_a = Material{})
+                 }), "frequency_hz"_a = defaults.frequencyHz, "ray_count"_a = defaults.rayCount,
+                 "max_reflections"_a = defaults.maxReflections, "max_distance"_a = defaults.maxDistance,
+                 "reception_radius"_a = defaults.receptionRadius, "background"_a = Material{},
+                 "max_image_order"_a = defaults.maxImageOrder, "image_budget"_a = defaults.imageBudget,
+                 "max_diffractions"_a = defaults.maxDiffractions, "delay_tolerance"_a = defaults.delayTolerance,
+                 "source_reference"_a = defaults.sourceReference, "mixed_diffraction"_a = defaults.mixedDiffraction)
+            .def_readwrite("mixed_diffraction", &SolverConfig::mixedDiffraction)
+            .def("copy", [](const SolverConfig &config) { return config; })
+            .def_readwrite("max_image_order", &SolverConfig::maxImageOrder)
+            .def_readwrite("image_budget", &SolverConfig::imageBudget)
+            .def_readwrite("max_diffractions", &SolverConfig::maxDiffractions)
             .def_readwrite("frequency_hz", &SolverConfig::frequencyHz)
             .def_readwrite("ray_count", &SolverConfig::rayCount)
             .def_readwrite("max_reflections", &SolverConfig::maxReflections)
@@ -102,6 +121,7 @@ void bind_point_ray(py::module_ &m) {
             .value("CAUSTIC", SpreadingStatus::Caustic);
 
     py::class_<SequenceReflection>(m, "SequenceReflection")
+            .def_readonly("patch_index", &SequenceReflection::patchIndex)
             .def_readonly("surface_index", &SequenceReflection::surfaceIndex)
             .def_readonly("position", &SequenceReflection::position)
             .def_readonly("normal", &SequenceReflection::normal)
@@ -111,6 +131,7 @@ void bind_point_ray(py::module_ &m) {
             .def_readonly("miss_distance", &ReceiverApproach::missDistance)
             .def_readonly("path_distance", &ReceiverApproach::pathDistance);
     py::class_<SequenceEvaluation>(m, "SequenceEvaluation")
+            .def_readonly("blocking_surface", &SequenceEvaluation::blockingSurface)
             .def_readonly("status", &SequenceEvaluation::status)
             .def_readonly("reflections", &SequenceEvaluation::reflections)
             .def_readonly("final_direction", &SequenceEvaluation::finalDirection)
@@ -121,6 +142,9 @@ void bind_point_ray(py::module_ &m) {
             .def_readonly("geometry", &RefinementResult::geometry)
             .def_readonly("iterations", &RefinementResult::iterations);
     py::class_<SpreadingResult>(m, "SpreadingResult")
+            .def_readonly("area_per_solid_angle", &SpreadingResult::areaPerSolidAngle)
+            .def_readonly("angular_step", &SpreadingResult::angularStep)
+            .def_readonly("derivative_difference", &SpreadingResult::derivativeDifference)
             .def_readonly("status", &SpreadingResult::status)
             .def_readonly("jacobian", &SpreadingResult::jacobian)
             .def_readonly("singular_values", &SpreadingResult::singularValues)
@@ -130,6 +154,10 @@ void bind_point_ray(py::module_ &m) {
             .def_readonly("incidence_angle", &Reflection::incidenceAngle)
             .def_readonly("s", &Reflection::s).def_readonly("p", &Reflection::p);
     py::class_<PathField>(m, "PathField")
+            .def_readonly("transported_field", &PathField::transportedField)
+            .def_readonly("optical_path", &PathField::opticalPath)
+            .def_readonly("frequency_hz", &PathField::frequencyHz)
+            .def_readonly("field_factor", &PathField::fieldFactor)
             .def_readonly("field", &PathField::field)
             .def_readonly("normalized_field", &PathField::normalizedField)
             .def_readonly("arrival_direction", &PathField::arrivalDirection)
@@ -160,18 +188,45 @@ void bind_point_ray(py::module_ &m) {
             .def_readonly("refinement", &Candidate::refinement)
             .def_property_readonly("coarse_vertices", [](const Candidate &c) { return to_points(c.coarseVertices); });
     py::class_<Path>(m, "Path")
-            .def_readonly("candidate", &Path::candidate)
-            .def_readonly("refinement", &Path::refinement)
-            .def_readonly("spreading", &Path::spreading)
+            .def_property_readonly("candidate", [](const Path &p) -> std::optional<std::size_t> {
+                if (p.diffraction) return {};
+                return p.candidate;
+            })
+            .def_property_readonly("kind", [](const Path &p) {
+                return p.diffraction ? "diffraction" : p.refinement.geometry.reflections.empty() ? "direct" : "reflection";
+            })
+            .def_readonly("diffraction", &Path::diffraction)
+            .def_property_readonly("refinement", [](const Path &p) {
+                return p.diffraction ? nullptr : &p.refinement;
+            }, py::return_value_policy::reference_internal)
+            .def_property_readonly("spreading", [](const Path &p) {
+                return p.diffraction ? nullptr : &p.spreading;
+            }, py::return_value_policy::reference_internal)
             .def_readonly("field", &Path::field)
             .def_readonly("source_field", &Path::sourceField)
             .def_readonly("coefficient", &Path::coefficient)
             .def_property_readonly("vertices", [](const Path &p) { return to_points(p.vertices()); });
+    py::class_<SolverDiagnostics>(m, "SolverDiagnostics")
+            .def_readonly("launched_rays", &SolverDiagnostics::launchedRays)
+            .def_readonly("receptions", &SolverDiagnostics::receptions)
+            .def_readonly("image_trials", &SolverDiagnostics::imageTrials)
+            .def_readonly("image_order", &SolverDiagnostics::imageOrder)
+            .def_readonly("image_budget_exhausted", &SolverDiagnostics::imageBudgetExhausted)
+            .def_readonly("candidate_count", &SolverDiagnostics::candidateCount)
+            .def_readonly("converged_count", &SolverDiagnostics::convergedCount)
+            .def_readonly("duplicate_count", &SolverDiagnostics::duplicateCount)
+            .def_readonly("field_count", &SolverDiagnostics::fieldCount)
+            .def_readonly("tap_count", &SolverDiagnostics::tapCount)
+            .def_readonly("refinement_status_counts", &SolverDiagnostics::refinementStatusCounts)
+            .def_readonly("spreading_status_counts", &SolverDiagnostics::spreadingStatusCounts);
     py::class_<SimulationResult>(m, "SimulationResult")
-            .def_readonly("config", &SimulationResult::config)
-            .def_readonly("scene", &SimulationResult::scene)
-            .def_readonly("transmitter", &SimulationResult::transmitter)
-            .def_readonly("receiver", &SimulationResult::receiver)
+            .def_property_readonly("config", [](const SimulationResult &s) { return s.config; })
+            .def_property_readonly("scene", [](const SimulationResult &s) { return s.scene; })
+            .def_property_readonly("transmitter", [](const SimulationResult &s) { return s.transmitter; })
+            .def_property_readonly("receiver", [](const SimulationResult &s) { return s.receiver; })
+            .def_readonly("diagnostics", &SimulationResult::diagnostics)
+            .def_readonly("warnings", &SimulationResult::warnings)
+            .def("with_receiver", &with_receiver, "antenna"_a)
             .def_readonly("paths", &SimulationResult::paths)
             .def_readonly("candidates", &SimulationResult::candidates)
             .def_readonly("impulse_response", &SimulationResult::impulseResponse)

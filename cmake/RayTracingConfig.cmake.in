@@ -1,5 +1,9 @@
 @PACKAGE_INIT@
 include(CMakeFindDependencyMacro)
 find_dependency(Eigen3 CONFIG)
+find_dependency(Threads)
+if (@RAYTRACING_ENABLE_CUDA@)
+    find_dependency(CUDAToolkit)
+endif ()
 include("${CMAKE_CURRENT_LIST_DIR}/RayTracingTargets.cmake")
 check_required_components(RayTracing)

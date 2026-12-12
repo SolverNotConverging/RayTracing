@@ -1,8 +1,11 @@
 #include <raytracing/refinement.hpp>
+#include "images.hpp"
+#include "queries.hpp"
 
 #include <Eigen/QR>
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <utility>
 
 namespace rt {
@@ -56,7 +59,7 @@ namespace {
             (ga.finalDirection - gb.finalDirection).norm() > directionTolerance)
             return false;
         for (std::size_t i = 0; i < ga.reflections.size(); ++i) {
-            if (ga.reflections[i].surfaceIndex != gb.reflections[i].surfaceIndex ||
+            if (ga.reflections[i].patchIndex != gb.reflections[i].patchIndex ||
                 (ga.reflections[i].position - gb.reflections[i].position).norm() > options.positionTolerance)
                 return false;
         }
@@ -67,9 +70,14 @@ namespace {
 RefinementResult refine_path(const Vec3 &transmitterPosition, const Vec3 &launchDirection,
                              const Vec3 &receiverPosition, const std::vector<Surface> &surfaces,
                              const std::vector<std::size_t> &surfaceSequence, const RefinementOptions &options) {
+    return detail::refine(transmitterPosition, launchDirection, receiverPosition, {surfaces}, surfaceSequence, options);
+}
+
+RefinementResult detail::refine(const Vec3 &transmitterPosition, const Vec3 &launchDirection,
+                                const Vec3 &receiverPosition, QueryScene scene,
+                                const std::vector<std::size_t> &surfaceSequence, const RefinementOptions &options) {
     auto evaluate = [&](const Vec3 &direction) {
-        return evaluate_sequence(transmitterPosition, direction, receiverPosition, surfaces, surfaceSequence,
-                                 options.tMin);
+        return replay(transmitterPosition, direction, receiverPosition, scene, surfaceSequence, options.tMin);
     };
     RefinementResult result;
     result.transmitterPosition = transmitterPosition;
@@ -102,7 +110,11 @@ RefinementResult refine_path(const Vec3 &transmitterPosition, const Vec3 &launch
                 result.status = RefinementStatus::PathTooLong;
             else if (collapsing_corner(result.geometry, options.cornerSeparationTolerance))
                 result.status = RefinementStatus::UnresolvedCorner;
-            else if (touches_cylinder_rim(result.geometry, surfaces, options.cornerSeparationTolerance))
+            else if (touches_cylinder_rim(result.geometry, scene.surfaces, options.cornerSeparationTolerance) ||
+                     (scene.compiled && std::any_of(result.geometry.reflections.begin(),
+                                                    result.geometry.reflections.end(), [&](const auto &hit) {
+                         return scene.compiled->on_boundary(hit.surfaceIndex, hit.position);
+                     })))
                 result.status = RefinementStatus::UnresolvedEdge;
             else
                 result.status = RefinementStatus::Converged;
@@ -175,23 +187,42 @@ RefinementResult refine_path(const Vec3 &transmitterPosition, const Vec3 &launch
     }
 }
 
-std::vector<std::size_t> deduplicate_paths(const std::vector<RefinementResult> &results,
-                                           const DeduplicationOptions &options) {
+namespace {
+template<class Lookup>
+std::vector<std::size_t> unique_indices(std::size_t size, Lookup at, const DeduplicationOptions &options) {
     std::vector<std::size_t> candidates;
-    for (std::size_t i = 0; i < results.size(); ++i)
-        if (results[i].status == RefinementStatus::Converged && usable(results[i].geometry))
+    for (std::size_t i = 0; i < size; ++i)
+        if (at(i).status == RefinementStatus::Converged && usable(at(i).geometry))
             candidates.push_back(i);
     std::stable_sort(candidates.begin(), candidates.end(), [&](std::size_t a, std::size_t b) {
-        return results[a].geometry.receiver->missDistance < results[b].geometry.receiver->missDistance;
+        return at(a).geometry.receiver->missDistance < at(b).geometry.receiver->missDistance;
     });
 
     std::vector<std::size_t> unique;
+    std::map<std::vector<std::size_t>, std::vector<std::size_t>> buckets;
     for (std::size_t candidate: candidates) {
-        const bool duplicate = std::any_of(unique.begin(), unique.end(), [&](std::size_t representative) {
-            return same_path(results[candidate], results[representative], options);
+        std::vector<std::size_t> key;
+        for (const auto &hit : at(candidate).geometry.reflections) key.push_back(hit.patchIndex);
+        auto &bucket = buckets[std::move(key)];
+        const bool duplicate = std::any_of(bucket.begin(), bucket.end(), [&](std::size_t representative) {
+            return same_path(at(candidate), at(representative), options);
         });
-        if (!duplicate) unique.push_back(candidate);
+        if (!duplicate) {
+            unique.push_back(candidate);
+            bucket.push_back(candidate);
+        }
     }
     return unique;
+}
+} // namespace
+
+std::vector<std::size_t> deduplicate_paths(const std::vector<RefinementResult> &paths,
+                                           const DeduplicationOptions &options) {
+    return unique_indices(paths.size(), [&](auto i) -> const auto & { return paths[i]; }, options);
+}
+
+std::vector<std::size_t> detail::unique_candidates(const std::vector<Candidate> &candidates,
+                                                  const DeduplicationOptions &options) {
+    return unique_indices(candidates.size(), [&](auto i) -> const auto & { return candidates[i].refinement; }, options);
 }
 } // namespace rt

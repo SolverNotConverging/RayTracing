@@ -8,7 +8,7 @@ namespace rt {
         double finiteDifferenceStep = 1e-5; // radians, approximately
         double maxDirectionStep = 0.2;
         int maxBacktracks = 12;
-        double tMin = 1e-8;
+        double tMin = 1e-8; // self-hit suppression on the preceding patch in compiled scenes
         double maxPathDistance = infinity;
         double cornerSeparationTolerance = 1e-5; // metres
     };
@@ -22,7 +22,7 @@ namespace rt {
         IterationLimit,
         PathTooLong,
         UnresolvedCorner, // coarse candidate kept; not a verified point-to-point path
-        UnresolvedEdge // stationary reflection lies on a cylinder rim
+        UnresolvedEdge // stationary reflection on a physical boundary (including a cylinder rim)
     };
 
     struct RefinementResult {

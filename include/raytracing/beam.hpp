@@ -33,6 +33,7 @@ namespace rt::beam {
         std::size_t object = 0;
         int before = -1, after = -1; // regions; -1 is the background
         EventKind kind = EventKind::Interface;
+        bool interiorSeam = false;
     };
 
     // Regions are the volumes; the last added volume containing a point wins.
@@ -44,6 +45,8 @@ namespace rt::beam {
         std::size_t add_surface(Shape shape, Material material); // conductor or PEC sheet
         // Absorb beams: surfaces on any hit, volumes on entry or exit.
         std::size_t add_termination(Shape shape, bool volume = false, Termination on = Termination::Entry);
+        // Share the immutable face BVH across solves. Editing this copy invalidates its index.
+        Scene compiled() const;
 
         int region_at(const Vec3 &point) const;
         const Material &material(int region) const;
@@ -60,6 +63,8 @@ namespace rt::beam {
         double tolerance_;
         std::vector<Object> objects_;
         std::vector<std::pair<std::size_t, Surface>> faces_;
+        struct Index;
+        std::shared_ptr<const Index> index_;
     };
 
     enum class InteractionKind { Reflect, Transmit };
@@ -80,6 +85,9 @@ namespace rt::beam {
         std::vector<Interaction> history;
         std::size_t branch = 0;
         std::int64_t parent = -1;
+        // Complex k/k0 after refraction. A missing value denotes the homogeneous
+        // launch wave n*direction. The attenuation direction may differ from phase.
+        std::optional<Vec3C> wavevector;
 
         void validate() const;
     };
@@ -170,7 +178,15 @@ namespace rt::beam {
         double launchedPower = 0.0, absorbedPower = 0.0, interfaceFluxResidual = 0.0;
 
         Vec3C field_at(const Vec3 &point) const;
-        std::vector<Vec3C> fields_at(const std::vector<Vec3> &points) const;
+        std::vector<Vec3C> fields_at(const std::vector<Vec3> &points, int threads = 0) const;
+        using Points = Eigen::Matrix<double, Eigen::Dynamic, 3, Eigen::RowMajor>;
+        using Fields = Eigen::Matrix<Complex, Eigen::Dynamic, 3, Eigen::RowMajor>;
+        Fields sample_grid(const Points &points, int threads = 0) const;
+        // Coherent area average, V/m. Tensor-product Gauss-Legendre quadrature,
+        // order nodes per axis. This is a uniformly weighted receive mode.
+        Vec3C aperture_field(const Rectangle &aperture, int order = 8, int threads = 0) const;
+        Complex aperture_response(const Rectangle &aperture, const Vec3C &analyzer = Vec3C::UnitX(),
+                                  int order = 8, int threads = 0) const;
         // One tap per segment reaching the point, delayed by its axis optical path / c
         // from launch and projected onto a unit analyzer. tap.paths indexes segments.
         ImpulseResponse impulse_response(const Vec3 &point, const Vec3C &analyzer = Vec3C::UnitX(),

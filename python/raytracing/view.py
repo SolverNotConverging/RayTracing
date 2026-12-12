@@ -62,23 +62,77 @@ def _finish(plotter, show, screenshot):
     return plotter
 
 
-def show_paths(result, *, show=True, screenshot=None, window_size=(1000, 750), dynamic_range_db=60.0):
-    """Point-ray result: surfaces, solved paths coloured by received level, Tx (red) and Rx (green)."""
+def show_paths(result, *, show=True, screenshot=None, window_size=(1000, 750), dynamic_range_db=60.0,
+               color_by="level", tap=None, path_ids=None, show_edges=False, show_rejected=False):
+    """Inspect a point solve by tap or path ID. Level is relative to the selected maximum."""
+    if color_by not in ("level", "delay", "kind", "status") or not np.isfinite(dynamic_range_db) or dynamic_range_db <= 0:
+        raise ValueError("Choose level, delay, kind or status and a positive dynamic range")
+    if tap is not None and path_ids is not None:
+        raise ValueError("Select either a tap or path IDs")
+    ids = result.impulse_response.taps[tap].paths if tap is not None else path_ids
+    paths = result.paths
+    ids = list(range(len(paths)) if ids is None else ids)
+    if any(i < 0 or i >= len(paths) for i in ids):
+        raise IndexError("Invalid path ID")
+    selected = [paths[i] for i in ids]
     pv, plotter = _plotter(show, window_size)
-    for surface in result.scene.surfaces:
-        plotter.add_mesh(_mesh(pv, surface), color=_SURFACE, opacity=0.3)
-    lines = _polylines(pv, [path.vertices for path in result.paths])
-    if lines is not None:
-        levels = np.array([abs(path.coefficient) if path.field is not None else np.nan for path in result.paths])
-        peak = np.nanmax(levels, initial=0)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            db = np.maximum(20 * np.log10(levels / peak), -dynamic_range_db) if peak > 0 else levels * np.nan
-        lines.cell_data["level (dB)"] = db
-        plotter.add_mesh(lines, scalars="level (dB)", clim=(-dynamic_range_db, 0), cmap="viridis",
-                         nan_color="grey", line_width=3)
+    blocked_by = set()
+    if show_rejected:
+        blocked_by = {c.refinement.geometry.blocking_surface for c in result.candidates}
+        blocked_by.discard(None)
+    for index, surface in enumerate(result.scene.surfaces):
+        color = "#b94736" if index in blocked_by else _SURFACE
+        plotter.add_mesh(_mesh(pv, surface), color=color, opacity=0.3, show_edges=show_edges)
+    if blocked_by:
+        labels = ", ".join(map(str, sorted(blocked_by)))
+        plotter.add_text(f"Blocking surfaces (red)   {labels}", position="lower_right",
+                         font_size=10, color="#922d20", name="blockers")
+    if show_edges:
+        edges = _polylines(pv, [[e.start, e.end] for e in _core.compile_geometry(result.scene).edges])
+        if edges is not None:
+            plotter.add_mesh(edges, color="#bf5a00", line_width=3)
+    if show_rejected:
+        rejected = _polylines(pv, [c.coarse_vertices for c in result.candidates
+                                    if c.refinement.status != _core.RefinementStatus.CONVERGED])
+        if rejected is not None:
+            plotter.add_mesh(rejected, color="#aa3333", opacity=0.45)
+    lines = _polylines(pv, [p.vertices for p in selected])
+    if lines is None:
+        plotter.add_text("No selected paths", font_size=11, color="black")
+    else:
+        lines.cell_data["Path ID"] = np.asarray(ids)
+        args = {}
+        if color_by == "level":
+            levels = np.array([abs(p.coefficient) if p.field is not None else np.nan for p in selected])
+            peak = np.nanmax(levels, initial=0)
+            with np.errstate(divide="ignore"):
+                data = np.maximum(20 * np.log10(levels / (peak or 1)), -dynamic_range_db)
+            label = "dB rel. strongest selected path"
+            args["clim"] = (-dynamic_range_db, 0)
+        elif color_by == "delay":
+            label = "Delay (ns)"
+            data = [p.field.delay * 1e9 if p.field is not None else np.nan for p in selected]
+        else:
+            names = [p.kind if color_by == "kind" else
+                     ("VALID" if p.field is not None else p.spreading.status.name) for p in selected]
+            labels, data = np.unique(names, return_inverse=True)
+            label = "Interaction" if color_by == "kind" else "Field status"
+            args.update(annotations=dict(enumerate(labels.tolist())), categories=True,
+                        scalar_bar_args={"n_labels": 0}, clim=(-0.5, len(labels) - 0.5))
+        if np.isfinite(data).any():
+            lines.cell_data[label] = data
+            plotter.add_mesh(lines, scalars=label, cmap="viridis", nan_color="grey", line_width=4, **args)
+        else:
+            plotter.add_mesh(lines, color="grey", line_width=3)
+            plotter.add_text("No finite path fields", font_size=11, color="black")
     extent = max(np.ptp(np.array(plotter.bounds).reshape(3, 2), axis=1).max(), 1e-3)
-    for endpoint, color in ((result.transmitter, "red"), (result.receiver, "green")):
-        plotter.add_mesh(pv.Sphere(radius=0.02 * extent, center=endpoint.position), color=color)
+    tx, rx = result.transmitter.position, result.receiver.position
+    if np.array_equal(tx, rx):
+        plotter.add_mesh(pv.Sphere(radius=0.02 * extent, center=tx), color="#7631a1")
+        plotter.add_point_labels([tx], ["Tx / Rx"], show_points=False, always_visible=True)
+    else:
+        for point, color in ((tx, "red"), (rx, "green")):
+            plotter.add_mesh(pv.Sphere(radius=0.02 * extent, center=point), color=color)
     return _finish(plotter, show, screenshot)
 
 
@@ -96,12 +150,14 @@ def show_beams(simulation, *, show=True, screenshot=None, window_size=(1000, 750
     """Beam simulation: material objects and every branch segment, coloured by its last interaction."""
     pv, plotter = _plotter(show, window_size)
     _add_beam_scene(pv, plotter, simulation.scene)
+    groups = {}
     for segment in simulation.segments:
         history = segment.state.history
         kind = "launch" if not history else history[-1].kind.name.lower()
         start = segment.state.position
-        plotter.add_mesh(pv.Line(start, start + segment.length * segment.state.direction),
-                         color=_COLORS[kind], line_width=2)
+        groups.setdefault(kind, []).append([start, start + segment.length * segment.state.direction])
+    for kind, lines in groups.items():
+        plotter.add_mesh(_polylines(pv, lines), color=_COLORS[kind], line_width=2)
     return _finish(plotter, show, screenshot)
 
 
@@ -113,6 +169,13 @@ def preview(scene, sources, *, frequency_hz=77e9, length=1.0, show=True, screens
     for source in sources if isinstance(sources, (list, tuple)) else [sources]:
         launched = source.launch(scene, frequency_hz)
         for state in launched if isinstance(launched, list) else [launched]:
+            if not np.any(state.curvature.imag):
+                plane = pv.Plane(center=state.position, direction=state.direction, i_size=length, j_size=length)
+                plotter.add_mesh(plane, color=_COLORS["launch"], opacity=0.24)
+                plotter.add_mesh(pv.Arrow(start=state.position, direction=state.direction, scale=length),
+                                 color=_COLORS["launch"])
+                plotter.add_text("Plane wave  /  launch plane", font_size=11, color="black")
+                continue
             material = scene.material(state.region)
             k = 2 * np.pi * frequency_hz / _core.SPEED_OF_LIGHT * material.index(frequency_hz).real
             stations = []

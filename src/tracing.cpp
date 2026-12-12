@@ -1,4 +1,5 @@
 #include <raytracing/tracing.hpp>
+#include "queries.hpp"
 #include <cmath>
 
 namespace rt {
@@ -35,8 +36,21 @@ namespace rt {
     TraceResult trace_ray(TracedRay &ray, const std::vector<Surface> &surfaces, const Vec3 &receiverPosition,
                           double receiverRadius, const TraceOptions &options,
                           const std::function<void(const TracedRay &)> &onReception) {
+        detail::Reception snapshot;
+        if (onReception) snapshot = [&](const TracedRay &prefix, double distance) {
+            auto received = prefix;
+            received.advance(distance);
+            onReception(received);
+        };
+        return detail::trace(ray, {surfaces}, receiverPosition, receiverRadius, options, snapshot);
+    }
+
+    TraceResult detail::trace(TracedRay &ray, QueryScene scene, const Vec3 &receiverPosition,
+                              double receiverRadius, const TraceOptions &options,
+                              const Reception &onReception) {
         int reflections = 0;
         double travelled = 0.0;
+        std::optional<std::size_t> previous;
         // Colocated launches must leave the sphere before a direct reception counts.
         // Distinct endpoints may share a capture sphere; refinement validates them.
         const double endpointSeparation = (ray.position() - receiverPosition).norm();
@@ -45,14 +59,11 @@ namespace rt {
             const auto receiverDistance = receiverArmed || (onReception && reflections > 0)
                                               ? intersect_receiver(ray, receiverPosition, receiverRadius)
                                               : std::nullopt;
-            const auto surface = nearest_surface(ray.position(), ray.direction, surfaces);
+            const auto surface = scene.segment(ray.position(), ray.direction, options.tMin, infinity, previous);
             const double remaining = options.maxDistance - travelled;
             const bool receiverFirst = receiverDistance && (!surface || *receiverDistance < surface->distance);
-            if (receiverFirst && onReception && *receiverDistance <= remaining) {
-                TracedRay received = ray;
-                received.advance(*receiverDistance);
-                onReception(received);
-            }
+            if (receiverFirst && onReception && *receiverDistance <= remaining)
+                onReception(ray, *receiverDistance);
             const bool stopAtReceiver = receiverFirst && !onReception;
 
             if (!stopAtReceiver && !surface) {
@@ -73,6 +84,7 @@ namespace rt {
             if (travelled >= options.maxDistance) return {TraceStatus::DistanceLimit, reflections, travelled};
             if (reflections >= options.maxReflections) return {TraceStatus::ReflectionLimit, reflections, travelled};
             ray.reflect(surface->normal, surface->surfaceIndex);
+            previous = surface->surfaceIndex;
             ++reflections;
         }
     }

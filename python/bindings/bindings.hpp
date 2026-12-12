@@ -14,3 +14,5 @@ using namespace py::literals;
 void bind_common(py::module_ &m);
 void bind_point_ray(py::module_ &m);
 void bind_beam(py::module_ &m);
+void bind_channel(py::module_ &m);
+void bind_layers(py::module_ &m);

@@ -16,6 +16,7 @@ namespace rt {
         Vec3 position;
         Vec3 normal;
         double segmentDistance; // from the previous vertex
+        std::size_t patchIndex = surfaceIndex; // physical patch, or raw primitive in uncompiled queries
     };
 
     struct ReceiverApproach {

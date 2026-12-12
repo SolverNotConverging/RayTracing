@@ -6,4 +6,6 @@ PYBIND11_MODULE(_core, m) {
     bind_common(m);
     bind_point_ray(m);
     bind_beam(m);
+    bind_channel(m);
+    bind_layers(m);
 }

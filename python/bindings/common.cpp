@@ -54,6 +54,12 @@ void bind_common(py::module_ &m) {
                         "name"_a = "dielectric")
             .def_static("conductor", &Material::conductor, "conductivity"_a, "mu"_a = 1.0, "name"_a = "conductor")
             .def_static("pec", &Material::pec, "name"_a = "PEC")
+            .def_static("tabulated", &Material::tabulated, "frequencies_hz"_a, "epsilon"_a,
+                        "conductivity"_a = 0.0, "mu"_a = 1.0, "name"_a = "tabulated",
+                        "Linear interpolation of passive complex permittivity within a measured band.")
+            .def_readonly("frequencies_hz", &Material::frequenciesHz)
+            .def_readonly("epsilon_samples", &Material::epsilonSamples)
+            .def("equivalent", &Material::equivalent, "other"_a)
             .def_readonly("kind", &Material::kind).def_readonly("epsilon", &Material::epsilon)
             .def_readonly("mu", &Material::mu).def_readonly("conductivity", &Material::conductivity)
             .def_readonly("name", &Material::name)

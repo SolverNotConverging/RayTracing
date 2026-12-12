@@ -1,4 +1,7 @@
 #include <raytracing/beam.hpp>
+#include <raytracing/scene.hpp>
+#include "parallel.hpp"
+#include "quadrature.hpp"
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -35,6 +38,20 @@ namespace rt::beam {
         }
 
         double admittance(const Material &m, double f) { return (m.index(f) / m.mu).real() / freeSpaceImpedance; }
+
+        // Eigen conjugates complex cross products. Maxwell's equations use
+        // bilinear vectors except for the conjugated H in the Poynting flux.
+        Vec3C cross(const Vec3C &a, const Vec3C &b) { return a.cross(b).conjugate(); }
+
+        Complex axial_index(const State &state, const Material &material, double f) {
+            if (!state.wavevector) return material.index(f);
+            return state.direction.cast<Complex>().dot(*state.wavevector);
+        }
+
+        double normal_flux(const Vec3C &field, const Vec3C &wave, const Vec3C &normal, double mu) {
+            const Vec3C h = cross(wave, field) / mu;
+            return std::abs(normal.dot(cross(field, h.conjugate())).real());
+        }
     } // namespace
 
     Frame frame(const Vec3 &direction) {
@@ -49,6 +66,40 @@ namespace rt::beam {
 
     // ---- Scene ---------------------------------------------------------------
 
+    struct Scene::Index {
+        std::optional<CompiledScene> all, sheets;
+        std::vector<std::optional<std::size_t>> sheetIds;
+        std::vector<std::size_t> volumes, entryTerminations;
+    };
+
+    Scene Scene::compiled() const {
+        if (index_) return *this;
+        auto index = std::make_shared<Index>();
+        rt::Scene all, sheets;
+        // Sheet overlap is a modelling conflict. Coincident volumes, however,
+        // obey region priority, so use a geometry-only index for the mixed set.
+        for (const auto &[id, face]: faces_) {
+            const auto &object = objects_[id];
+            if (!object.volume && object.material)
+                index->sheetIds.push_back(sheets.add(face, *object.material));
+            else index->sheetIds.push_back(std::nullopt);
+        }
+        if (!sheets.surfaces().empty()) index->sheets.emplace(sheets);
+        if (sheets.surfaces().size() == faces_.size()) index->all = index->sheets;
+        else {
+            for (const auto &face: faces_) all.add(face.second, Material::pec());
+            index->all.emplace(all);
+        }
+        for (std::size_t i = 0; i < objects_.size(); ++i) {
+            const auto &object = objects_[i];
+            if (object.volume && object.material) index->volumes.push_back(i);
+            if (object.volume && object.termination == Termination::Entry) index->entryTerminations.push_back(i);
+        }
+        Scene copy = *this;
+        copy.index_ = std::move(index);
+        return copy;
+    }
+
     Scene::Scene(Material background, double tolerance) : background_(std::move(background)), tolerance_(tolerance) {
         background_.validate();
         require(transparent(background_), "The background must be a dielectric");
@@ -58,6 +109,7 @@ namespace rt::beam {
     std::size_t Scene::add(Object object) {
         validate_shape(object.shape);
         if (object.material) object.material->validate();
+        index_.reset();
         const auto id = objects_.size();
         for (const auto &face: faces(object.shape)) faces_.emplace_back(id, face);
         objects_.push_back(std::move(object));
@@ -83,6 +135,11 @@ namespace rt::beam {
     }
 
     int Scene::region_at(const Vec3 &p) const {
+        if (index_) {
+            for (auto i = index_->volumes.rbegin(); i != index_->volumes.rend(); ++i)
+                if (contains(objects_[*i].shape, p)) return static_cast<int>(*i);
+            return -1;
+        }
         for (std::size_t i = objects_.size(); i > 0; --i) {
             const auto &o = objects_[i - 1];
             if (o.volume && o.material && contains(o.shape, p)) return static_cast<int>(i - 1);
@@ -91,30 +148,47 @@ namespace rt::beam {
     }
 
     const Material &Scene::material(int region) const {
-        return region == -1 ? background_ : *objects_.at(region).material;
+        if (region == -1) return background_;
+        const auto &object = objects_.at(region);
+        require(object.volume && object.material.has_value(), "A beam region must be a material volume");
+        return *object.material;
     }
 
     bool Scene::starts_terminated(const Vec3 &p) const {
+        if (index_) return std::any_of(index_->entryTerminations.begin(), index_->entryTerminations.end(),
+                                       [&](auto i) { return contains(objects_[i].shape, p); });
         return std::any_of(objects_.begin(), objects_.end(), [&](const auto &o) {
             return o.volume && o.termination == Termination::Entry && contains(o.shape, p);
         });
     }
 
     std::optional<Event> Scene::next_event(const Vec3 &origin, const Vec3 &direction, double maxDistance) const {
+        if (!index_) return compiled().next_event(origin, direction, maxDistance);
         struct FaceHit {
             double distance;
             std::size_t object;
             Surface face;
             Vec3 normal;
+            std::size_t index;
         };
         Vec3 current = origin;
         double travelled = 0;
         // Step over crossings between identical materials until something happens.
         while (maxDistance - travelled > tolerance_) {
             std::vector<FaceHit> hits;
-            for (const auto &[id, face]: faces_)
+            const auto test = [&](std::size_t i) {
+                const auto &[id, face] = faces_[i];
                 if (const auto hit = intersect(current, direction, face, tolerance_, maxDistance - travelled))
-                    hits.push_back({hit->distance, id, face, hit->normal});
+                    hits.push_back({hit->distance, id, face, hit->normal, i});
+            };
+            if (index_->all && tolerance_ <= simultaneousHitTolerance) {
+                const auto nearest = index_->all->closest_hit(current, direction, tolerance_, maxDistance - travelled);
+                if (!nearest) return std::nullopt;
+                for (auto id: nearest->coincidentSurfaces) test(id);
+            } else {
+                // A wider user tie tolerance may require faces beyond the BVH query's tie set.
+                for (std::size_t i = 0; i < faces_.size(); ++i) test(i);
+            }
             if (hits.empty()) return std::nullopt;
             std::stable_sort(hits.begin(), hits.end(), [](const auto &a, const auto &b) {
                 return a.distance < b.distance;
@@ -123,8 +197,12 @@ namespace rt::beam {
             std::erase_if(hits, [&](const auto &h) { return h.distance - distance > tolerance_; });
             const Vec3 p = current + distance * direction;
             const int before = region_at(p - probe * direction), after = region_at(p + probe * direction);
+            const auto seam = [&](const FaceHit &h) {
+                const auto sheetId = index_->sheetIds[h.index];
+                return sheetId && edge_distance(h.face, p) <= 1e-9 && !index_->sheets->on_boundary(*sheetId, p);
+            };
             const auto event = [&](const FaceHit &h, EventKind kind) {
-                return Event{travelled + distance, p, h.normal, h.face, h.object, before, after, kind};
+                return Event{travelled + distance, p, h.normal, h.face, h.object, before, after, kind, seam(h)};
             };
 
             for (const auto &h: hits) {
@@ -152,9 +230,10 @@ namespace rt::beam {
                     sheet = sheet || isSheet;
                 }
                 for (const auto &h: active)
-                    if (std::abs(winner->normal.dot(h.normal)) < 1 - 1e-10 || edge_distance(h.face, p) <= tolerance_)
+                    if (std::abs(winner->normal.dot(h.normal)) < 1 - 1e-10 ||
+                        (edge_distance(h.face, p) <= tolerance_ && !seam(h)))
                         return event(*winner, EventKind::Ambiguous);
-                if (sheet || material(before) != material(after)) return event(*winner, EventKind::Interface);
+                if (sheet || !material(before).equivalent(material(after))) return event(*winner, EventKind::Interface);
             }
             current = p + probe * direction;
             travelled += distance + probe;
@@ -170,13 +249,20 @@ namespace rt::beam {
                 (basis.transpose() * direction).norm() < 1e-10,
                 "Beam state needs a finite position, unit direction and orthonormal transverse basis");
         require(curvature.allFinite() && field.allFinite() && std::isfinite(power) && power >= 0 &&
+                std::isfinite(distance) && distance >= 0 && std::isfinite(opticalPath) && opticalPath >= 0 &&
+                (!wavevector || wavevector->allFinite()) &&
                 (curvature - curvature.transpose()).norm() <= 1e-10 * std::max(1.0, curvature.norm()),
                 "Beam state needs a finite symmetric curvature, finite field and nonnegative power");
     }
 
-    State propagate(const State &state, double distance, const Material &material, double frequencyHz) {
-        const Complex n = material.index(frequencyHz);
-        const double k0 = wavenumber(frequencyHz);
+    // Field sampling does not advance a branch. Avoid allocating/copying its
+    // interaction history at every grid point.
+    struct Wavefront {
+        Mat2C curvature;
+        Vec3C field;
+    };
+
+    static Wavefront wavefront(const State &state, double distance, Complex n, double k0) {
         const auto &h = state.curvature;
         // det(I + distance h) through the eigenvalues of h, with a continuous square root.
         const Complex halfTrace = h.trace() / 2.0;
@@ -184,10 +270,18 @@ namespace rt::beam {
         const Complex a = 1.0 + distance * (halfTrace + delta), b = 1.0 + distance * (halfTrace - delta);
         require(std::min(std::abs(a), std::abs(b)) >= 1e-14,
                 "Plane wave reached a geometrical focus; use a finite GaussianBeam");
+        return {h * (Mat2C::Identity() + distance * h).inverse(),
+                state.field / (std::sqrt(a) * std::sqrt(b)) * std::exp(Complex(0, 1) * k0 * n * distance)};
+    }
+
+    State propagate(const State &state, double distance, const Material &material, double frequencyHz) {
+        const Complex n = axial_index(state, material, frequencyHz);
+        const double k0 = wavenumber(frequencyHz);
+        const auto at = wavefront(state, distance, n, k0);
         State result = state;
         result.position += distance * state.direction;
-        result.curvature = h * (Mat2C::Identity() + distance * h).inverse();
-        result.field = state.field / (std::sqrt(a) * std::sqrt(b)) * std::exp(Complex(0, 1) * k0 * n * distance);
+        result.curvature = at.curvature;
+        result.field = at.field;
         result.power *= std::exp(-2 * k0 * n.imag() * distance);
         result.distance += distance;
         result.opticalPath += n.real() * distance;
@@ -198,17 +292,22 @@ namespace rt::beam {
         const Vec3 offset = point - state.position;
         const double s = offset.dot(state.direction);
         if (s < 0 || s >= length) return Vec3C::Zero();
-        const auto at = propagate(state, s, material, frequencyHz);
         const Eigen::Vector2cd x = (state.basis.transpose() * offset).cast<Complex>();
-        const double k = wavenumber(frequencyHz) * material.index(frequencyHz).real();
-        return at.field * std::exp(Complex(0, 0.5) * k * (x.transpose() * at.curvature * x).value());
+        const double k0 = wavenumber(frequencyHz);
+        const Complex n = axial_index(state, material, frequencyHz);
+        const auto at = wavefront(state, s, n, k0);
+        const double k = k0 * n.real();
+        const double transverseLoss = state.wavevector
+            ? k0 * state.wavevector->imag().dot(offset - s * state.direction) : 0;
+        return at.field * std::exp(Complex(0, 0.5) * k * (x.transpose() * at.curvature * x).value() - transverseLoss);
     }
 
     Eigen::Vector2d Segment::radii(double distance) const {
-        const auto at = propagate(state, distance, material, frequencyHz);
+        const Complex n = axial_index(state, material, frequencyHz);
+        const auto at = wavefront(state, distance, n, wavenumber(frequencyHz));
         const Eigen::Vector2d values = Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d>(at.curvature.imag()).eigenvalues();
         if (values.minCoeff() <= 0) return Eigen::Vector2d::Constant(infinity);
-        const double k = wavenumber(frequencyHz) * material.index(frequencyHz).real();
+        const double k = wavenumber(frequencyHz) * n.real();
         return (2 / (k * values.array())).sqrt();
     }
 
@@ -217,7 +316,7 @@ namespace rt::beam {
     State GaussianBeam::launch(const Scene &scene, double frequencyHz) const {
         const Vec3 d = unit(direction);
         const Frame basis = oriented_frame(d, transverseAxis);
-        require(waistPosition.allFinite() && (waistRadius.array() > 0).all() && positive(power) &&
+        require(waistPosition.allFinite() && waistRadius.allFinite() && (waistRadius.array() > 0).all() && positive(power) &&
                 std::isfinite(phase) && std::isfinite(launchDistance),
                 "Gaussian beam needs a finite waist, positive radii and power, and finite phase");
         const Vec3 origin = waistPosition + launchDistance * d;
@@ -292,7 +391,8 @@ namespace rt::beam {
 
     std::vector<State> ApertureSource::launch(const Scene &scene, double f) const {
         require(!frequencyHz || f == *frequencyHz, "This aperture field was sampled at a different frequency");
-        require(samples >= 3 && (halfWidths.array() > 0).all() && positive(beamletRadius) && rcond > 0 && rcond < 1 &&
+        require(samples >= 3 && samples <= 46340 && position.allFinite() && halfWidths.allFinite() &&
+                (halfWidths.array() > 0).all() && positive(beamletRadius) && rcond > 0 && rcond < 1 &&
                 field, "Aperture needs samples >= 3, positive sizes, 0 < rcond < 1 and a field callback");
         const Vec3 d = unit(direction);
         const Frame basis = frame(d);
@@ -306,6 +406,7 @@ namespace rt::beam {
                         -halfWidths[1] + 2 * halfWidths[1] * j / (samples - 1);
                 positions.push_back(position + basis * xy.row(row).transpose());
                 const Vec3C e = field(positions.back());
+                require(e.allFinite(), "Aperture samples must be finite");
                 real.row(row) = e.real();
                 imag.row(row) = e.imag();
             }
@@ -345,9 +446,11 @@ namespace rt::beam {
                                                 double frequencyHz) {
         const Vec3 d = unit(direction);
         ApertureSource source{position, d, halfWidths, samples, beamletRadius, {}, 1e-10, frequencyHz};
+        antenna.validate(frequencyHz);
         source.field = [antenna, antennaPosition, d, frequencyHz](const Vec3 &p) -> Vec3C {
             const Vec3 offset = p - antennaPosition;
             const double distance = offset.norm();
+            require(positive(distance), "Aperture sample must be separated from antenna");
             const Vec3C e = antenna.farfield(offset / distance, frequencyHz) / distance;
             const Vec3C dc = d.cast<Complex>();
             return (e - dc * dc.dot(e)) * std::exp(Complex(0, wavenumber(frequencyHz) * distance));
@@ -378,12 +481,29 @@ namespace rt::beam {
         const auto &incoming = scene.material(state.region);
         const auto &object = scene.objects()[event.object];
         const auto &outgoing = object.volume ? scene.material(event.after) : *object.material;
-        const auto coefficients = fresnel(incoming, outgoing, c, f);
-        // s: perpendicular to the plane of incidence; p = s x d.
-        Vec3 s = d.cross(normal);
-        s = s.norm() > 1e-10 ? s.normalized() : Vec3(u.col(0));
-        const Vec3 p = s.cross(d);
-        const Complex es = s.cast<Complex>().dot(state.field), ep = p.cast<Complex>().dot(state.field);
+        const Vec3C nc = normal.cast<Complex>();
+        const Complex nIn = incoming.index(f);
+        const Vec3C wave = state.wavevector.value_or(nIn * d.cast<Complex>());
+        const Complex q1 = -nc.dot(wave);
+        const Vec3C tangent = wave + q1 * nc;
+        const Complex tangent2 = (tangent.transpose() * tangent).value();
+        const Complex q2 = outgoing.kind == MaterialKind::PEC ? 0.0 : normal_wavenumber(outgoing, tangent2, f);
+        const auto coefficients = fresnel_normal(incoming, outgoing, q1, q2, f);
+        // Complex TE/TM bases carry the longitudinal component of the electric
+        // field in an inhomogeneous wave. Tangential wavevector is continuous.
+        Vec3C s = cross(wave, nc);
+        if (s.norm() < 1e-12 * std::abs(nIn)) s = u.col(0).cast<Complex>();
+        else {
+            const Complex length = std::sqrt((s.transpose() * s).value());
+            if (std::abs(length) < 1e-12 * s.norm()) {
+                stop = TerminalReason::LossyCritical;
+                return {};
+            }
+            s /= length;
+        }
+        const Vec3C p = cross(s, wave / nIn);
+        const Complex es = (s.transpose() * state.field).value(), ep = (p.transpose() * state.field).value();
+        const double incomingFlux = normal_flux(state.field, wave, nc, incoming.mu);
         // Transport the transverse ray bundle across the curved interface.
         const Eigen::Matrix3d projection = Eigen::Matrix3d::Identity() - d * normal.transpose() / normal.dot(d);
         const Frame dx = projection * u, dn = curvature(event.face, event.position, normal) * dx;
@@ -394,9 +514,10 @@ namespace rt::beam {
             Frame derivativeX, derivativeD;
             Complex cs, cp;
             int region;
-            double powerRatio = 1;
+            Vec3C childWave;
             if (kind == InteractionKind::Reflect) {
                 direction = d + 2 * c * normal;
+                childWave = tangent + q1 * nc;
                 cs = coefficients.rs;
                 cp = coefficients.rp;
                 derivativeX = -2 * (normal * (d.transpose() * dn) + d.dot(normal) * dn);
@@ -404,24 +525,25 @@ namespace rt::beam {
                 region = state.region;
             } else {
                 if (!transparent(outgoing)) continue;
-                const double n1 = incoming.index(f).real(), n2 = outgoing.index(f).real();
-                const double eta = n1 / n2, ct2 = 1 - eta * eta * (1 - c * c);
-                if (ct2 <= 1e-14) { // total internal reflection
-                    if (outgoing.index(f).imag() != 0 || incoming.index(f).imag() != 0) {
+                const Complex nOut = outgoing.index(f);
+                if ((q2 * q2).real() <= 1e-14 * std::norm(nOut)) {
+                    if (nOut.imag() != 0 || nIn.imag() != 0) {
                         stop = TerminalReason::LossyCritical;
                         return {};
                     }
-                    continue;
+                    continue; // No propagating ray in the total-internal-reflection regime.
                 }
-                const double ct = std::sqrt(ct2), derivative = eta - eta * eta * c / ct;
-                direction = eta * d + (eta * c - ct) * normal;
+                childWave = tangent - q2 * nc;
+                direction = childWave.real().normalized();
+                // For weak-loss paraxial bundles, use the real phase directions
+                // for the curvature Jacobian. Plane waves do not require it.
+                const double eta = wave.real().norm() / childWave.real().norm();
+                const double ct = -direction.dot(normal), derivative = eta - eta * eta * c / ct;
                 cs = coefficients.ts;
                 cp = coefficients.tp;
                 derivativeX = (eta * c - ct) * dn - normal * (derivative * (d.transpose() * dn));
                 derivativeD = eta * u - normal * (derivative * (normal.transpose() * u));
                 region = event.after;
-                powerRatio = admittance(outgoing, f) * std::abs(direction.normalized().dot(normal)) /
-                             (admittance(incoming, f) * c);
             }
             direction.normalize();
             const Frame v = frame(direction);
@@ -430,15 +552,17 @@ namespace rt::beam {
                        (v.transpose() * derivativeD).cast<Complex>() * state.curvature) *
                       a.inverse().cast<Complex>();
             h = ((h + h.transpose()) / 2.0).eval(); // symmetric up to rounding
-            const Vec3C field = cs * es * s.cast<Complex>() + cp * ep * s.cross(direction).cast<Complex>();
+            const auto &medium = scene.material(region);
+            const Vec3C field = cs * es * s + cp * ep * cross(s, childWave / medium.index(f));
             State child = state;
+            child.wavevector = childWave;
             child.position = event.position;
             child.direction = direction;
             child.basis = v;
             child.curvature = h;
             child.field = field;
             child.region = region;
-            child.power = state.power * powerRatio * field.squaredNorm() / std::max(state.field.squaredNorm(), 1e-300);
+            child.power = state.power * normal_flux(field, childWave, nc, medium.mu) / std::max(incomingFlux, 1e-300);
             child.history.push_back({event.object, kind, state.region, region});
             children.push_back(std::move(child));
         }
@@ -462,33 +586,73 @@ namespace rt::beam {
     }
 
     Vec3C Simulation::field_at(const Vec3 &p) const {
+        require(p.allFinite(), "Beam observation point must be finite");
         const auto &medium = scene.material(scene.region_at(p));
         if (!transparent(medium) || scene.starts_terminated(p)) return Vec3C::Zero();
         Vec3C result = Vec3C::Zero();
         for (const auto &segment: segments)
-            if (segment.material == medium) result += segment.field_at(p);
+            if (segment.material.equivalent(medium)) result += segment.field_at(p);
         return result;
     }
 
-    std::vector<Vec3C> Simulation::fields_at(const std::vector<Vec3> &points) const {
-        std::vector<Vec3C> values;
-        values.reserve(points.size());
-        for (const auto &p: points) values.push_back(field_at(p));
+    std::vector<Vec3C> Simulation::fields_at(const std::vector<Vec3> &points, int threads) const {
+        std::vector<Vec3C> values(points.size());
+        detail::parallel_for(points.size(), threads, [&](std::size_t i) {
+            values[i] = field_at(points[i]);
+        });
         return values;
+    }
+
+    Simulation::Fields Simulation::sample_grid(const Points &points, int threads) const {
+        Fields values(points.rows(), 3);
+        detail::parallel_for(static_cast<std::size_t>(points.rows()), threads, [&](std::size_t i) {
+            values.row(i) = field_at(points.row(i).transpose()).transpose();
+        });
+        return values;
+    }
+
+    Vec3C Simulation::aperture_field(const Rectangle &aperture, int order, int threads) const {
+        validate_surface(aperture);
+        require(order > 0 && order <= 1024, "Aperture order must be in [1,1024]");
+        const auto [nodes, weights] = detail::gauss_legendre(static_cast<std::size_t>(order));
+        // Accumulate rows independently with bounded storage. Fixed reduction
+        // order keeps the coherent sum reproducible across thread counts.
+        std::vector<Vec3C> rows(order, Vec3C::Zero());
+        detail::parallel_for(order, threads, [&](std::size_t i) {
+            const Vec3 centre = aperture.center + aperture.halfWidth * nodes[i] * aperture.u;
+            for (int j = 0; j < order; ++j) {
+                const Vec3 point = centre + aperture.halfHeight * nodes[j] * aperture.v;
+                rows[i] += weights[j] * field_at(point);
+            }
+        });
+        Vec3C mean = Vec3C::Zero();
+        for (int i = 0; i < order; ++i) mean += (weights[i] / 4) * rows[i];
+        return mean;
+    }
+
+    Complex Simulation::aperture_response(const Rectangle &aperture, const Vec3C &analyzer,
+                                          int order, int threads) const {
+        require(analyzer.allFinite() && std::abs(analyzer.norm() - 1.0) <= 1e-10,
+                "Polarization analyzer must be a finite unit vector");
+        return analyzer.dot(aperture_field(aperture, order, threads));
     }
 
     ImpulseResponse Simulation::impulse_response(const Vec3 &point, const Vec3C &analyzer,
                                                  double delayTolerance) const {
+        require(point.allFinite(), "Beam observation point must be finite");
+        require(analyzer.allFinite() && std::abs(analyzer.norm() - 1.0) <= 1e-10,
+                "Polarization analyzer must be a finite unit vector");
         std::vector<ImpulseTap> taps;
         const auto &medium = scene.material(scene.region_at(point));
-        if (!transparent(medium) || scene.starts_terminated(point)) return {config.frequencyHz, {}};
-        const double n = medium.index(config.frequencyHz).real();
+        if (!transparent(medium) || scene.starts_terminated(point))
+            return group_taps({}, config.frequencyHz, delayTolerance);
         for (std::size_t i = 0; i < segments.size(); ++i) {
             const auto &segment = segments[i];
-            if (segment.material != medium) continue;
+            if (!segment.material.equivalent(medium)) continue;
             const Vec3C field = segment.field_at(point); // zero outside the segment
             if (field.isZero(0)) continue;
             const double distance = (point - segment.state.position).dot(segment.state.direction);
+            const double n = axial_index(segment.state, medium, config.frequencyHz).real();
             const double delay = (segment.state.opticalPath + n * distance) / speedOfLight;
             taps.push_back({delay, analyzer.dot(field), field, {i}});
         }
@@ -502,7 +666,7 @@ namespace rt::beam {
         return result;
     }
 
-    Simulation solve_states(const Scene &scene, std::vector<State> states, const SolverConfig &config) {
+    Simulation solve_states(const Scene &input, std::vector<State> states, const SolverConfig &config) {
         const double f = config.frequencyHz;
         require(positive(f) && positive(config.maxDistance) && config.maxInteractions >= 0 && config.maxBranches >= 1 &&
                 config.minPowerFraction >= 0 && config.minPowerFraction < 1 &&
@@ -516,11 +680,12 @@ namespace rt::beam {
             require(n.imag() <= config.maxLossRatio * n.real(),
                     "Dielectric loss exceeds max_loss_ratio; strongly absorbing refraction is unsupported");
         };
+        Simulation result{config, input.compiled()};
+        const auto &scene = result.scene;
         weakLoss(scene.background());
         for (const auto &o: scene.objects())
             if (o.material) weakLoss(*o.material);
 
-        Simulation result{config, scene};
         for (std::size_t i = 0; i < states.size(); ++i) {
             states[i].validate();
             require(transparent(scene.material(states[i].region)), "Cannot launch inside an opaque material");
@@ -576,8 +741,11 @@ namespace rt::beam {
             }
             end.region = event->before;
             if (const auto widths = segment.radii(length); widths.allFinite()) {
+                if (material.index(f).imag() > 0 || (scene.material(event->after).kind == MaterialKind::Dielectric &&
+                                                     scene.material(event->after).index(f).imag() > 0))
+                    warn("Weak-loss Gaussian curvature uses the real phase-direction Jacobian");
                 const double footprint = 3 * widths.maxCoeff() / std::max(std::abs(state.direction.dot(event->normal)), 1e-10);
-                if (edge_distance(event->face, event->position) < footprint)
+                if (!event->interiorSeam && edge_distance(event->face, event->position) < footprint)
                     warn("Branch " + std::to_string(state.branch) + ": beam footprint approaches object " +
                          std::to_string(event->object) + " edge; clipping is not modelled");
             }

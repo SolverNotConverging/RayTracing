@@ -1,4 +1,5 @@
 #include <raytracing/spreading.hpp>
+#include "queries.hpp"
 
 #include <Eigen/SVD>
 #include <cmath>
@@ -35,8 +36,17 @@ unsigned int segment_foci(const Bundle &x, const Bundle &v, const Vec3 &k,
     return static_cast<unsigned int>(inside(q/c2)) + static_cast<unsigned int>(inside(c0/q));
 }
 
-unsigned int count_caustics(const SequenceEvaluation &path, const Vec3 &launch,
-                           const Vec3 &u, const Vec3 &v, const std::vector<Surface> &surfaces) {
+struct Transport {
+    Bundle endpoint;
+    unsigned int caustics;
+};
+
+// Differentiate both intersection time and reflected direction. The bundle
+// is parameterized by an infinitesimal change of launch direction at fixed
+// total arclength. Projection onto the final transverse plane removes the
+// corresponding longitudinal correction at the receiver.
+Transport transport(const SequenceEvaluation &path, const Vec3 &launch,
+                    const Vec3 &u, const Vec3 &v, const std::vector<Surface> &surfaces) {
     Bundle x = Bundle::Zero(), d;
     d.col(0)=u; d.col(1)=v;
     Vec3 k=launch;
@@ -56,7 +66,8 @@ unsigned int count_caustics(const SequenceEvaluation &path, const Vec3 &launch,
         x=q-k*dt;
         if (!x.allFinite() || !d.allFinite()) throw std::runtime_error("Variational transport overflow");
     }
-    return count+segment_foci(x,d,k,path.receiver->finalSegmentDistance,false);
+    const double distance = path.receiver->finalSegmentDistance;
+    return {x + distance * d, count + segment_foci(x, d, k, distance, false)};
 }
 }
 
@@ -64,8 +75,16 @@ SpreadingResult calculate_spreading(
     const Vec3 &transmitterPosition, const Vec3 &launchDirection,
     const Vec3 &receiverPosition, const std::vector<Surface> &surfaces,
     const std::vector<std::size_t> &surfaceSequence, const SpreadingOptions &options) {
-    const auto central = evaluate_sequence(transmitterPosition, launchDirection,
-                                           receiverPosition, surfaces, surfaceSequence, options.tMin);
+    return detail::spread(transmitterPosition, launchDirection, receiverPosition, {surfaces}, surfaceSequence, options);
+}
+
+SpreadingResult detail::spread(
+    const Vec3 &transmitterPosition, const Vec3 &launchDirection,
+    const Vec3 &receiverPosition, QueryScene scene, const std::vector<std::size_t> &surfaceSequence,
+    const SpreadingOptions &options) {
+    const auto &surfaces = scene.surfaces;
+    const auto central = replay(transmitterPosition, launchDirection,
+                                receiverPosition, scene, surfaceSequence, options.tMin);
     SpreadingResult result;
     if (central.status != SequenceStatus::Valid || !central.receiver ||
         central.receiver->missDistance > options.receiverTolerance)
@@ -77,10 +96,64 @@ SpreadingResult calculate_spreading(
     result.receiverU = planeNormal.unitOrthogonal();
     result.receiverV = planeNormal.cross(result.receiverU).normalized();
 
+    // Unfolding a smooth planar sequence is an isometry. The two tangent
+    // directions rotate with every reflection and stretch by the total length.
+    // Real patch boundaries have already been rejected during refinement.
+    // Keep the independent finite difference implementation for raw queries.
+    if (scene.compiled && std::none_of(surfaceSequence.begin(), surfaceSequence.end(), [&](auto index) {
+            return std::holds_alternative<Sphere>(surfaces[index]) ||
+                   std::holds_alternative<Cylinder>(surfaces[index]);
+        })) {
+        Vec3 u = result.launchU, v = result.launchV;
+        for (const auto &hit : central.reflections) {
+            u = reflected_direction(u, hit.normal);
+            v = reflected_direction(v, hit.normal);
+        }
+        const double length = central.receiver->pathDistance;
+        result.jacobian << result.receiverU.dot(u), result.receiverU.dot(v),
+                           result.receiverV.dot(u), result.receiverV.dot(v);
+        result.jacobian *= length;
+        result.singularValues.setConstant(length);
+        result.areaPerSolidAngle = length * length;
+        if (length <= options.minimumSingularValue) {
+            result.status = SpreadingStatus::Caustic;
+            return result;
+        }
+        result.fieldFactor = options.referenceDistance / length;
+        result.status = SpreadingStatus::Valid;
+        return result;
+    }
+
+    if (scene.compiled) {
+        result.status = SpreadingStatus::UnstableDerivative;
+        try {
+            const auto bundle = transport(central, launchDirection, result.launchU, result.launchV, surfaces);
+            result.causticCount = bundle.caustics;
+            result.jacobian.row(0) = result.receiverU.transpose() * bundle.endpoint;
+            result.jacobian.row(1) = result.receiverV.transpose() * bundle.endpoint;
+        } catch (const std::runtime_error &) {
+            // A grazing hit, degenerate bundle or overflow is local to this path.
+            return result;
+        }
+        if (!result.jacobian.allFinite()) return result;
+        result.singularValues = Eigen::JacobiSVD<Eigen::Matrix2d>(result.jacobian).singularValues();
+        result.areaPerSolidAngle = std::abs(result.jacobian.determinant());
+        if (result.singularValues[1] <= options.minimumSingularValue ||
+            result.singularValues[1] <= options.minimumSingularValueRatio * result.singularValues[0]) {
+            result.status = SpreadingStatus::Caustic;
+            return result;
+        }
+        const double factor = options.referenceDistance / std::sqrt(result.areaPerSolidAngle);
+        if (!std::isfinite(factor) || factor <= 0) return result;
+        result.fieldFactor = factor;
+        result.status = SpreadingStatus::Valid;
+        return result;
+    }
+
     const auto coordinates = [&](double alpha, double beta) -> std::optional<Eigen::Vector2d> {
         const Vec3 direction = (launchDirection + alpha * result.launchU + beta * result.launchV).normalized();
-        const auto trial = evaluate_sequence(transmitterPosition, direction, receiverPosition,
-                                             surfaces, surfaceSequence, options.tMin);
+        const auto trial = replay(transmitterPosition, direction, receiverPosition,
+                                  scene, surfaceSequence, options.tMin);
         // The closest-point visibility interval may differ from the fixed-plane
         // interval. Recheck visibility below against the actual plane distance.
         if ((trial.status != SequenceStatus::Valid && trial.status != SequenceStatus::FinalSegmentBlocked) ||
@@ -90,8 +163,7 @@ SpreadingResult calculate_spreading(
         if (denominator <= 1e-8) return std::nullopt;
         const double distance = (receiverPosition - trial.finalOrigin).dot(planeNormal) / denominator;
         if (!std::isfinite(distance) || distance < 0.0) return std::nullopt;
-        if (distance > options.tMin && nearest_surface(trial.finalOrigin, trial.finalDirection,
-                                                        surfaces, options.tMin, distance))
+        if (distance > options.tMin && scene.closest(trial.finalOrigin, trial.finalDirection, options.tMin, distance))
             return std::nullopt;
         const Vec3 offset = trial.finalOrigin + distance * trial.finalDirection - receiverPosition;
         Eigen::Vector2d value{result.receiverU.dot(offset), result.receiverV.dot(offset)};
@@ -139,7 +211,7 @@ SpreadingResult calculate_spreading(
         const double factor = options.referenceDistance / std::sqrt(result.areaPerSolidAngle);
         if (!std::isfinite(factor) || factor <= 0) return result;
         result.fieldFactor = factor;
-        result.causticCount = count_caustics(central, launchDirection, result.launchU, result.launchV, surfaces);
+        result.causticCount = transport(central, launchDirection, result.launchU, result.launchV, surfaces).caustics;
         result.status = SpreadingStatus::Valid;
         return result;
     }
